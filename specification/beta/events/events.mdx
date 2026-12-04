@@ -104,6 +104,7 @@ The client SDK chooses the mode and runs the loop. The model sees only the event
   "events": [
     {
       "name": "email.received",
+      "title": "Email received", // optional
       "description": "Fires when a new email arrives in the inbox",
       "delivery": ["poll"],
       "inputSchema": {
@@ -160,6 +161,7 @@ The client SDK chooses the mode and runs the loop. The model sees only the event
 }
 ```
 
+- `title` is an optional human-readable name for display. If it is absent, clients SHOULD display `name`.
 - `delivery` lists the delivery modes the event type supports. It is any non-empty subset of `"poll"`, `"push"` and `"webhook"`. No mode is mandatory. A client that cannot use any of the listed modes cannot subscribe to the event type.
 - `inputSchema` is a JSON Schema for valid subscription arguments. Arguments may be filters (which narrow the event stream), transforms (which modify payloads) or other server-defined configuration. This mirrors the `inputSchema`/`arguments` pairing on tools. As on tools, a property MAY carry an `x-mcp-header` annotation, which mirrors that argument into an HTTP header (see [Custom headers from subscription arguments](#custom-headers-from-subscription-arguments)).
 - `payloadSchema` is a JSON Schema for `data` in delivered events.
@@ -175,7 +177,7 @@ A breaking change SHOULD instead be published under a new event name and served 
 
 #### Dynamic event types
 
-If the set of available event types changes at runtime, or the descriptor of any of them changes (`description`, `delivery`, `inputSchema`, `payloadSchema`), a server that declared `listChanged: true` sends `notifications/events/list_changed`. Examples are a plugin being loaded, a data source being connected, or a schema gaining a field. The client SHOULD call `events/list` again to refresh its registry of event types. This is consistent with `notifications/tools/list_changed` and `notifications/resources/list_changed`.
+If the set of available event types changes at runtime, or the descriptor of any of them changes (`title`, `description`, `delivery`, `inputSchema`, `payloadSchema`), a server that declared `listChanged: true` sends `notifications/events/list_changed`. Examples are a plugin being loaded, a data source being connected, or a schema gaining a field. The client SHOULD call `events/list` again to refresh its registry of event types. This is consistent with `notifications/tools/list_changed` and `notifications/resources/list_changed`.
 
 Like the core `list_changed` notifications, it is delivered only on a `subscriptions/listen` stream, and only when the client opted in. This extension adds one field to the `notifications` filter of `subscriptions/listen`:
 
