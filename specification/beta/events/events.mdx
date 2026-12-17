@@ -821,6 +821,7 @@ The table lists the threats this extension is designed to defend against, and th
 | Cross-tenant subscription tampering (guessing the tuple to unsubscribe or rotate another tenant's secret) | Webhook requires an authenticated principal, subscription identity includes `principal`, and the derived `id` is a routing handle that is not a capability. ([Subscription identity](#subscription-identity))                                                                 |
 | Response oracle, or probing internal services through error detail                                        | `deliveryStatus.lastError` is a fixed category string only, and never raw endpoint bodies, headers or status lines. ([Webhook delivery status](#webhook-delivery-status))                                                                                                     |
 | Server-side resource exhaustion (subscription flooding)                                                   | `ResourceExhausted` limits. Webhook subscriptions expire without a refresh at the TTL the server granted, and a server that grants long or no-expiry TTLs explicitly accepts the retention burden. ([Error Handling](#error-handling), [Subscription TTL](#subscription-ttl)) |
+| An agent woken again by its own response to an event                                                      | Event types that agents act on offer an argument that leaves out occurrences the subscriber caused, and clients bound how often one subscription can start unattended work. ([Feedback loops](#feedback-loops))                                                               |
 
 ### Event payloads are untrusted data
 
@@ -843,6 +844,14 @@ Servers SHOULD keep event payloads minimal: enough to identify and triage the ev
 **Delivery time.** The server SHOULD periodically re-verify permissions. If the user's access is revoked, for example because they were removed from a Slack channel, the server terminates the subscription with the signal for its mode (see [Subscription Termination](#subscription-termination)).
 
 **Action time.** Receipt of an event does NOT constitute authorization to act. The agent's response to an event, such as calling a tool, goes through normal MCP authorization.
+
+### Feedback loops
+
+An agent woken by an event often acts on the system the event came from: it replies to the email or comments on the issue. That write can produce a new occurrence that matches the same subscription and wakes the agent again. The occurrence does not say who caused the change, and this extension does not define causation, so a client cannot always tell its own write from someone else's.
+
+**Servers.** If an agent is likely to act on the resource an event type reports on, the event type SHOULD offer an argument in its `inputSchema` that leaves out occurrences caused by the subscribing principal, such as `includeOwnComments` on an `issue.commented` event type. The argument's description SHOULD say whether those occurrences are included by default. The server knows which principal a subscription runs as, so it can filter before anything is delivered.
+
+**Clients.** That argument does not stop two agents that answer each other, because each one's comment belongs to someone else. A client that starts unattended work from occurrences SHOULD limit how often one subscription can do so, and SHOULD tell the user when it reaches the limit.
 
 ### Governance
 
