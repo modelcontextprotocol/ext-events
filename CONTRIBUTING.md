@@ -41,6 +41,12 @@ When adding experimental findings or new proposals:
 - Be explicit about what worked, what didn't, and what remains untested
 - Attribute community input with GitHub handles and link to the source where possible
 
+### Schema Validation
+
+Run `npm ci` and then `npm run check:schema` before submitting a change to the specification or the schema. It type-checks `schema/beta/schema.ts`, checks that `schema/beta/schema.json` is current, validates each JSON example in the specification against the definition `scripts/schema.mjs` names for it, and checks the specification's field, envelope and error tables against the types. CI runs the same command on pull requests.
+
+When you add, remove or move a JSON example, update the `examples` list in `scripts/schema.mjs` to say what it is. When you change a wire shape, change `schema.ts` in the same pull request and run `npm run generate:schemas`. The base protocol types are vendored at the commit pinned in `scripts/fetch-spec-types.mjs`; `npm run fetch:spec-types` reproduces them, and a repin is its own reviewed change.
+
 ### Filing Issues
 
 Use GitHub Issues for:

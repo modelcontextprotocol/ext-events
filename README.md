@@ -45,4 +45,12 @@ See the full [Working Group Charter](https://modelcontextprotocol.io/community/w
 | :--- | :--- | :--- | :--- |
 | Events (`io.modelcontextprotocol/events`) | Beta | [`specification/beta/events/`](specification/beta/events/events.mdx) | [SEP-3415](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md) |
 
+## Machine-readable schema
+
+[`schema/beta/schema.ts`](schema/beta/schema.ts) exports the wire types of the Beta Events specification. [`schema/beta/schema.json`](schema/beta/schema.json) is generated from it with the base protocol's `typescript-json-schema` generator and integer-number convention. It uses JSON Schema 2020-12 and the identifier `https://modelcontextprotocol.io/ext-events/beta/schema.json`. A Beta revision may make breaking changes under the same identifier; pin to a commit of this repository if you need fixed content.
+
+The JSON file is a container of named `$defs`, like the core MCP schema. Validate a specific definition (for example `#/$defs/PollEventsResult` or `#/$defs/WebhookBody`), not the container. It includes the base definitions it refers to, so validation runs offline.
+
+The [specification](specification/beta/events/events.mdx) remains normative. CI validates every JSON example in it against a named definition, and checks the event occurrence table, the webhook envelope table and the error code table against the types. This is structural validation only: cursor semantics, signatures, ordering and the other prose requirements still need conformance tests.
+
 This repository will hold proposals, reference implementations, and experimental findings as the WG's work progresses. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to participate.

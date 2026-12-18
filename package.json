@@ -1,0 +1,23 @@
+{
+  "name": "@modelcontextprotocol/ext-events",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Specification and schema for the MCP Events extension",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "generate:schemas": "node scripts/schema.mjs --write",
+    "fetch:spec-types": "node scripts/fetch-spec-types.mjs",
+    "check:schema": "tsc --noEmit && node scripts/schema.mjs && node --test scripts/schema.test.mjs"
+  },
+  "devDependencies": {
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
+    "mdast-util-from-markdown": "2.0.2",
+    "typescript": "6.0.3",
+    "typescript-json-schema": "0.68.0"
+  }
+}
