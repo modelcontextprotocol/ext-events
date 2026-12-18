@@ -37,6 +37,9 @@ export interface EventsCapability {
    * @default false
    */
   listChanged?: boolean;
+
+  /** Additional profiles available for every webhook-enabled event type. */
+  webhookProfiles?: string[];
 }
 
 /**
@@ -76,6 +79,14 @@ export interface EventType {
    * @minItems 1
    */
   delivery: EventDeliveryMode[];
+
+  /**
+   * CloudEvents occurrence type. Defaults to the MCP event name.
+   *
+   * @minLength 1
+   * @not {"enum":["io.modelcontextprotocol.events.gap","io.modelcontextprotocol.events.terminated"]}
+   */
+  cloudEventsType?: string;
 
   /**
    * JSON Schema for valid subscription arguments. A property MAY carry an
@@ -137,8 +148,8 @@ export interface EventOccurrence {
   data: { [key: string]: unknown };
 
   /**
-   * Subscription position after this event. Push and webhook only; poll
-   * carries the cursor at the response level.
+   * Stream position for push, safe-to-persist watermark for webhook.
+   * Poll carries the cursor at the response level.
    */
   cursor?: EventCursor;
 
@@ -316,10 +327,10 @@ export interface EventsTerminatedNotification extends JSONRPCNotification {
 
 /* Webhook */
 
-/**
- * A webhook callback for `events/subscribe`.
- */
-export interface WebhookDelivery {
+/** A webhook callback for `events/subscribe`. */
+export type WebhookDelivery = DefaultWebhookDelivery | CloudEventsWebhookDelivery;
+
+interface WebhookCallback {
   mode: "webhook";
 
   /**
@@ -329,6 +340,15 @@ export interface WebhookDelivery {
    * @pattern ^https://
    */
   url: string;
+}
+
+/**
+ * Default signed delivery. Omit the profile to preserve existing subscriptions.
+ *
+ * @not {"required":["profile"]}
+ */
+export interface DefaultWebhookDelivery extends WebhookCallback {
+  profile?: never;
 
   /**
    * Standard Webhooks signing secret: `whsec_` and the base64 of 24 to 64 random bytes.
@@ -336,6 +356,16 @@ export interface WebhookDelivery {
    * @pattern ^whsec_[A-Za-z0-9+/]{32,86}={0,2}$
    */
   secret: string;
+}
+
+/**
+ * Token-authorized CloudEvents delivery. Credentials are configured outside MCP.
+ *
+ * @not {"required":["secret"]}
+ */
+export interface CloudEventsWebhookDelivery extends WebhookCallback {
+  profile: "cloudevents";
+  secret?: never;
 }
 
 export interface SubscribeEventsRequestParams extends EventSubscriptionParams {
@@ -403,7 +433,7 @@ export interface DeliveryStatus {
 }
 
 export interface SubscribeEventsResult extends Result {
-  /** Server-derived, stable for (principal, url, name, arguments). */
+  /** Server-derived, stable for the subscription key, including any selected profile. */
   id: string;
 
   /**
@@ -432,6 +462,8 @@ export interface UnsubscribeEventsRequestParams extends RequestParams {
   delivery: {
     /** @format uri */
     url: string;
+    /** Repeat the original profile selection, including omission for the default. */
+    profile?: "cloudevents";
   };
 }
 
@@ -440,10 +472,10 @@ export interface UnsubscribeEventsRequest extends JSONRPCRequest {
   params: UnsubscribeEventsRequestParams;
 }
 
-/**
- * The body of a webhook POST: an event occurrence, or a control envelope.
- */
-export type WebhookBody =
+/** The body of a webhook POST, according to the selected profile. */
+export type WebhookBody = DefaultWebhookBody | CloudEventsWebhookBody;
+
+export type DefaultWebhookBody =
   | EventOccurrence
   | WebhookGapEnvelope
   | WebhookTerminatedEnvelope
@@ -467,11 +499,61 @@ export interface WebhookVerificationEnvelope {
   challenge: string;
 }
 
+/** One structured JSON CloudEvent, never a batch. */
+export type CloudEventsWebhookBody = CloudEventOccurrence | CloudEventGap | CloudEventTerminated;
+
+interface CloudEventContext {
+  specversion: "1.0";
+  /** @minLength 1 */
+  id: string;
+  /**
+   * @format uri-reference
+   * @minLength 1
+   */
+  source: string;
+  /** @format date-time */
+  time: string;
+  datacontenttype: "application/json";
+  /** @format uri */
+  dataschema?: string | null;
+  /** @minLength 1 */
+  mcpsubscriptionid: string;
+  data_base64?: never;
+}
+
+/** @not {"required":["data_base64"]} */
+export interface CloudEventOccurrence extends CloudEventContext {
+  /**
+   * @minLength 1
+   * @not {"enum":["io.modelcontextprotocol.events.gap","io.modelcontextprotocol.events.terminated"]}
+   */
+  type: string;
+  data: EventOccurrence["data"];
+  /** Omit when no watermark is available. Receivers treat JSON null as absent. */
+  mcpcursor?: EventCursor;
+}
+
+/** @not {"required":["data_base64"]} */
+export interface CloudEventGap extends CloudEventContext {
+  type: "io.modelcontextprotocol.events.gap";
+  /** Unset. The fresh cursor is carried only in data.cursor. */
+  mcpcursor?: null;
+  data: { cursor: EventCursor };
+}
+
+/** @not {"required":["data_base64"]} */
+export interface CloudEventTerminated extends CloudEventContext {
+  type: "io.modelcontextprotocol.events.terminated";
+  /** Unset. Termination does not carry a watermark. */
+  mcpcursor?: null;
+  data: { error: Error };
+}
+
 /* Errors */
 
 /** An unknown event name, or no subscription that matches on `events/unsubscribe`. */
 export const NOT_FOUND = -32023;
-/** The principal is not permitted for this event and arguments, or its access was revoked. */
+/** The principal lacks access to the event, arguments, destination or delivery credentials. */
 export const FORBIDDEN = -32024;
 /** A server-imposed limit or quota was reached. */
 export const RESOURCE_EXHAUSTED = -32025;

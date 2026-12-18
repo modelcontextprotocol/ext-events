@@ -12,6 +12,13 @@
           "description": "Whether the server sends `notifications/events/list_changed`.",
           "default": false,
           "type": "boolean"
+        },
+        "webhookProfiles": {
+          "description": "Additional profiles available for every webhook-enabled event type.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     },
@@ -76,6 +83,17 @@
           "items": {
             "$ref": "#/$defs/EventDeliveryMode"
           }
+        },
+        "cloudEventsType": {
+          "description": "CloudEvents occurrence type. Defaults to the MCP event name.",
+          "minLength": 1,
+          "not": {
+            "enum": [
+              "io.modelcontextprotocol.events.gap",
+              "io.modelcontextprotocol.events.terminated"
+            ]
+          },
+          "type": "string"
         },
         "inputSchema": {
           "description": "JSON Schema for valid subscription arguments. A property MAY carry an\n`x-mcp-header` annotation, as on tools.",
@@ -255,7 +273,7 @@
           "additionalProperties": {}
         },
         "cursor": {
-          "description": "Subscription position after this event. Push and webhook only; poll\ncarries the cursor at the response level.",
+          "description": "Stream position for push, safe-to-persist watermark for webhook.\nPoll carries the cursor at the response level.",
           "type": [
             "null",
             "string"
@@ -637,7 +655,7 @@
           "additionalProperties": {}
         },
         "cursor": {
-          "description": "Subscription position after this event. Push and webhook only; poll\ncarries the cursor at the response level.",
+          "description": "Stream position for push, safe-to-persist watermark for webhook.\nPoll carries the cursor at the response level.",
           "type": [
             "null",
             "string"
@@ -773,8 +791,29 @@
     },
     "WebhookDelivery": {
       "description": "A webhook callback for `events/subscribe`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DefaultWebhookDelivery"
+        },
+        {
+          "$ref": "#/$defs/CloudEventsWebhookDelivery"
+        }
+      ]
+    },
+    "DefaultWebhookDelivery": {
+      "description": "Default signed delivery. Omit the profile to preserve existing subscriptions.",
+      "not": {
+        "required": [
+          "profile"
+        ]
+      },
       "type": "object",
       "properties": {
+        "secret": {
+          "description": "Standard Webhooks signing secret: `whsec_` and the base64 of 24 to 64 random bytes.",
+          "pattern": "^whsec_[A-Za-z0-9+/]{32,86}={0,2}$",
+          "type": "string"
+        },
         "mode": {
           "type": "string",
           "const": "webhook"
@@ -784,16 +823,41 @@
           "format": "uri",
           "pattern": "^https://",
           "type": "string"
-        },
-        "secret": {
-          "description": "Standard Webhooks signing secret: `whsec_` and the base64 of 24 to 64 random bytes.",
-          "pattern": "^whsec_[A-Za-z0-9+/]{32,86}={0,2}$",
-          "type": "string"
         }
       },
       "required": [
         "mode",
         "secret",
+        "url"
+      ]
+    },
+    "CloudEventsWebhookDelivery": {
+      "description": "Token-authorized CloudEvents delivery. Credentials are configured outside MCP.",
+      "not": {
+        "required": [
+          "secret"
+        ]
+      },
+      "type": "object",
+      "properties": {
+        "profile": {
+          "type": "string",
+          "const": "cloudevents"
+        },
+        "mode": {
+          "type": "string",
+          "const": "webhook"
+        },
+        "url": {
+          "description": "The callback URL. MUST be `https`.",
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
+        "profile",
         "url"
       ]
     },
@@ -938,7 +1002,7 @@
       "type": "object",
       "properties": {
         "id": {
-          "description": "Server-derived, stable for (principal, url, name, arguments).",
+          "description": "Server-derived, stable for the subscription key, including any selected profile.",
           "type": "string"
         },
         "refreshBefore": {
@@ -1014,6 +1078,11 @@
             "url": {
               "format": "uri",
               "type": "string"
+            },
+            "profile": {
+              "description": "Repeat the original profile selection, including omission for the default.",
+              "const": "cloudevents",
+              "type": "string"
             }
           },
           "required": [
@@ -1056,7 +1125,32 @@
       ]
     },
     "WebhookBody": {
-      "description": "The body of a webhook POST: an event occurrence, or a control envelope.",
+      "description": "The body of a webhook POST, according to the selected profile.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EventOccurrence"
+        },
+        {
+          "$ref": "#/$defs/WebhookGapEnvelope"
+        },
+        {
+          "$ref": "#/$defs/WebhookTerminatedEnvelope"
+        },
+        {
+          "$ref": "#/$defs/WebhookVerificationEnvelope"
+        },
+        {
+          "$ref": "#/$defs/CloudEventOccurrence"
+        },
+        {
+          "$ref": "#/$defs/CloudEventGap"
+        },
+        {
+          "$ref": "#/$defs/CloudEventTerminated"
+        }
+      ]
+    },
+    "DefaultWebhookBody": {
       "anyOf": [
         {
           "$ref": "#/$defs/EventOccurrence"
@@ -1120,6 +1214,235 @@
       },
       "required": [
         "challenge",
+        "type"
+      ]
+    },
+    "CloudEventsWebhookBody": {
+      "description": "One structured JSON CloudEvent, never a batch.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CloudEventOccurrence"
+        },
+        {
+          "$ref": "#/$defs/CloudEventGap"
+        },
+        {
+          "$ref": "#/$defs/CloudEventTerminated"
+        }
+      ]
+    },
+    "CloudEventOccurrence": {
+      "not": {
+        "required": [
+          "data_base64"
+        ]
+      },
+      "type": "object",
+      "properties": {
+        "type": {
+          "minLength": 1,
+          "not": {
+            "enum": [
+              "io.modelcontextprotocol.events.gap",
+              "io.modelcontextprotocol.events.terminated"
+            ]
+          },
+          "type": "string"
+        },
+        "data": {
+          "type": "object",
+          "additionalProperties": {}
+        },
+        "mcpcursor": {
+          "description": "Omit when no watermark is available. Receivers treat JSON null as absent.",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "specversion": {
+          "type": "string",
+          "const": "1.0"
+        },
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "source": {
+          "format": "uri-reference",
+          "minLength": 1,
+          "type": "string"
+        },
+        "time": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "datacontenttype": {
+          "type": "string",
+          "const": "application/json"
+        },
+        "dataschema": {
+          "format": "uri",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "mcpsubscriptionid": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "data",
+        "datacontenttype",
+        "id",
+        "mcpsubscriptionid",
+        "source",
+        "specversion",
+        "time",
+        "type"
+      ]
+    },
+    "CloudEventGap": {
+      "not": {
+        "required": [
+          "data_base64"
+        ]
+      },
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "io.modelcontextprotocol.events.gap"
+        },
+        "mcpcursor": {
+          "description": "Unset. The fresh cursor is carried only in data.cursor.",
+          "type": "null"
+        },
+        "data": {
+          "type": "object",
+          "properties": {
+            "cursor": {
+              "$ref": "#/$defs/EventCursor"
+            }
+          },
+          "required": [
+            "cursor"
+          ]
+        },
+        "specversion": {
+          "type": "string",
+          "const": "1.0"
+        },
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "source": {
+          "format": "uri-reference",
+          "minLength": 1,
+          "type": "string"
+        },
+        "time": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "datacontenttype": {
+          "type": "string",
+          "const": "application/json"
+        },
+        "dataschema": {
+          "format": "uri",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "mcpsubscriptionid": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "data",
+        "datacontenttype",
+        "id",
+        "mcpsubscriptionid",
+        "source",
+        "specversion",
+        "time",
+        "type"
+      ]
+    },
+    "CloudEventTerminated": {
+      "not": {
+        "required": [
+          "data_base64"
+        ]
+      },
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "io.modelcontextprotocol.events.terminated"
+        },
+        "mcpcursor": {
+          "description": "Unset. Termination does not carry a watermark.",
+          "type": "null"
+        },
+        "data": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/Error"
+            }
+          },
+          "required": [
+            "error"
+          ]
+        },
+        "specversion": {
+          "type": "string",
+          "const": "1.0"
+        },
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "source": {
+          "format": "uri-reference",
+          "minLength": 1,
+          "type": "string"
+        },
+        "time": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "datacontenttype": {
+          "type": "string",
+          "const": "application/json"
+        },
+        "dataschema": {
+          "format": "uri",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "mcpsubscriptionid": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "data",
+        "datacontenttype",
+        "id",
+        "mcpsubscriptionid",
+        "source",
+        "specversion",
+        "time",
         "type"
       ]
     },

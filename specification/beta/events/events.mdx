@@ -12,7 +12,7 @@ title: Events Extension
 
 Events lets an MCP client subscribe to things that happen in an upstream system, such as a Slack message, a GitHub push or a PagerDuty incident, and have an agent react when they occur without the user being present.
 
-A server lists its event types with `events/list`. Each event type has a name, an `inputSchema` for subscription arguments, a `payloadSchema`, and the delivery modes it supports. A client subscribes with `(name, arguments)` and receives event occurrences carrying `{eventId, name, timestamp, data, cursor}` (formatted on webhooks as structured JSON CloudEvents). There are three delivery modes, advertised per event type, and none is mandatory: poll (`events/poll`), push (`events/stream`) and webhook (`events/subscribe`).
+A server lists its event types with `events/list`. Each event type has a name, an `inputSchema` for subscription arguments, a `payloadSchema`, and the delivery modes it supports. A client subscribes with `(name, arguments)` and receives event occurrences of the form `{eventId, name, timestamp, data, cursor}`. There are three delivery modes, advertised per event type, and none is mandatory: poll (`events/poll`), push (`events/stream`) and webhook (`events/subscribe`). Webhook subscribers can also request [CloudEvents delivery](#cloudevents-webhook-profile) when the server offers it.
 
 This extension is in **Beta**. Real usage is welcome, and breaking changes are expected to be rare and will be documented. The motivation, design rationale, open questions and non-normative SDK guidance are in [SEP-3415](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md).
 
@@ -48,8 +48,8 @@ A server advertises event support in the capabilities it returns from `server/di
     "capabilities": {
       "extensions": {
         "io.modelcontextprotocol/events": {
-          "revision": "2",
           "listChanged": true,
+          "webhookProfiles": ["cloudevents"],
         },
       },
     },
@@ -57,10 +57,10 @@ A server advertises event support in the capabilities it returns from `server/di
 }
 ```
 
-The server's settings object has two members:
+Both server settings are optional. An empty object declares event support with neither list-change notifications nor additional webhook profiles.
 
-- `revision` (string, required for revision `"2"`): `"2"`, an opaque discovery signal identifying this Beta specification revision ([SEP-3392](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3392-extension-lifecycle.md#identifiers-and-compatibility); see [Changelog](#changelog)), not per-subscription format negotiation. An omitted `revision` identifies the initial Beta revision; there is no `"1"` value on the wire, and a server implementing revision `"2"` MUST include `"revision": "2"` and MUST NOT omit it. Per SEP-3392, a client that receives a `revision` value it does not recognize SHOULD NOT enable the extension.
-- `listChanged` (boolean, optional, default `false`): whether the server sends `notifications/events/list_changed` (see [Dynamic event types](#dynamic-event-types)). `{"revision": "2"}` declares revision `"2"` event support with no list-change notifications.
+- `listChanged` (boolean, default `false`) says whether the server sends `notifications/events/list_changed` (see [Dynamic event types](#dynamic-event-types)).
+- `webhookProfiles` (array of strings, default `[]`) lists additional profiles supported for **every** event type offering `"webhook"`. This specification defines `"cloudevents"`. Clients MUST ignore unrecognized entries. Advertising a profile does not change the default or add a delivery mode.
 
 A client MAY declare the same identifier with an empty settings object, in its per-request capabilities, to indicate that it understands the extension:
 
@@ -145,7 +145,7 @@ The client SDK chooses the mode and runs the loop. The model sees only the event
       "name": "incident.created",
       "description": "Fires when a new PagerDuty incident is created",
       "delivery": ["webhook", "push", "poll"],
-      "cloudEventsType": "com.example.incident.created", // optional; defaults to name
+      "cloudEventsType": "com.example.incident.created",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -168,7 +168,7 @@ The client SDK chooses the mode and runs the loop. The model sees only the event
 
 - `title` is an optional human-readable name for display. If it is absent, clients SHOULD display `name`.
 - `delivery` lists the delivery modes the event type supports. It is any non-empty subset of `"poll"`, `"push"` and `"webhook"`. No mode is mandatory. A client that cannot use any of the listed modes cannot subscribe to the event type.
-- `cloudEventsType` is an optional non-empty CloudEvents `String` ([CloudEvents v1.0.2](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#type)) giving the `type` attribute emitted on webhook event deliveries for this event type (see [Webhook event delivery](#webhook-event-delivery)). If it is omitted, the CloudEvents `type` defaults to `name`. Poll and push deliveries do not use it.
+- `cloudEventsType` is the optional CloudEvents `type` for occurrences delivered under the `cloudevents` profile. It defaults to `name`. For event types offered through this profile, the effective value MUST be a non-empty CloudEvents `String` distinct from the [reserved control types](#event-representation). It MUST remain stable for the lifetime of the event type so that routing rules keep matching. Clients use `name`, not `cloudEventsType`, in MCP requests.
 - `inputSchema` is a JSON Schema for valid subscription arguments. Arguments may be filters (which narrow the event stream), transforms (which modify payloads) or other server-defined configuration. This mirrors the `inputSchema`/`arguments` pairing on tools. As on tools, a property MAY carry an `x-mcp-header` annotation, which mirrors that argument into an HTTP header (see [Custom headers from subscription arguments](#custom-headers-from-subscription-arguments)).
 - `payloadSchema` is a JSON Schema for `data` in delivered events.
 
@@ -178,8 +178,6 @@ The client SDK chooses the mode and runs the loop. The model sees only the event
 - Existing fields SHOULD NOT be removed, renamed or retyped.
 - Enums SHOULD NOT be narrowed.
 - `inputSchema` SHOULD NOT be tightened so that previously accepted `arguments` become invalid. A webhook refresh re-sends them, and would fail with `InvalidParams`.
-
-While an event type offers `"webhook"`, its effective CloudEvents `type` (`cloudEventsType` if present, otherwise `name`) MUST NOT change in place, because webhook routers filter on `type` and resubscribing does not update external router rules. Setting `cloudEventsType` explicitly to `name`, or omitting it when it already equaled `name`, does not change the wire value.
 
 A breaking change SHOULD instead be published under a new event name and served alongside the old one for a migration period, after which the old name is removed (see [Event type removal and breaking changes](#event-type-removal-and-breaking-changes)).
 
@@ -216,16 +214,16 @@ Poll holds no server-side subscription to terminate. A poll against a removed na
 
 ### Event Occurrences
 
-Each entry in a poll result's `events[]` and the params of `notifications/events/event` is an `EventOccurrence`. Push notifications additionally carry the stream's subscription ID in `_meta` (see [Push-Based Delivery](#push-based-delivery)). Webhook event deliveries format each occurrence as a structured JSON CloudEvent (see [Webhook event delivery](#webhook-event-delivery)), and webhook delivery also sends control bodies that are not events (see [Non-event webhook bodies](#non-event-webhook-bodies)).
+Each entry in a poll result's `events[]`, the params of `notifications/events/event`, and the body of a default webhook event delivery is an `EventOccurrence`. Push notifications additionally carry the stream's subscription ID in `_meta` (see [Push-Based Delivery](#push-based-delivery)). The default webhook profile also sends [non-event control bodies](#non-event-webhook-bodies). The [CloudEvents webhook profile](#cloudevents-webhook-profile) represents both occurrences and subscription notices as CloudEvents.
 
-| Field       | Type              | Required | Description                                                                                                                                                                                                                                                                                                                                       |
-| ----------- | ----------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `eventId`   | string            | yes      | Stable identifier of the upstream event, for deduplication within a subscription.                                                                                                                                                                                                                                                                 |
-| `name`      | string            | yes      | Event type name.                                                                                                                                                                                                                                                                                                                                  |
-| `timestamp` | string (ISO 8601) | yes      | When the event occurred.                                                                                                                                                                                                                                                                                                                          |
-| `data`      | object            | yes      | Payload that conforms to the event type's `payloadSchema`.                                                                                                                                                                                                                                                                                        |
-| `cursor`    | string \| null    | no       | For push, the subscription position after this event; for webhook, `mcpcursor` is the subscription's safe-to-persist watermark rather than this event's position. Poll carries the cursor at the response level. `null` when the event type does not support replay (see [Cursor Lifecycle](#cursor-lifecycle)). |
-| `_meta`     | object            | no       | Reserved for protocol and extension metadata on poll and push occurrences, consistent with `_meta` on other MCP types. Not governed by `payloadSchema`. Unmapped occurrence `_meta` is not copied onto webhook CloudEvents (see [Webhook event delivery](#webhook-event-delivery)).                              |
+| Field       | Type              | Required | Description                                                                                                                                                                                                   |
+| ----------- | ----------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `eventId`   | string            | yes      | Stable identifier of the upstream event, for deduplication within a subscription.                                                                                                                             |
+| `name`      | string            | yes      | Event type name.                                                                                                                                                                                              |
+| `timestamp` | string (ISO 8601) | yes      | When the event occurred.                                                                                                                                                                                      |
+| `data`      | object            | yes      | Payload that conforms to the event type's `payloadSchema`.                                                                                                                                                    |
+| `cursor`    | string \| null    | no       | Stream position for push, safe-to-persist watermark for webhooks. Poll carries it at the response level. `null` when replay is unavailable (see [Cursor Lifecycle](#cursor-lifecycle)). |
+| `_meta`     | object            | no       | Reserved for protocol and extension metadata, consistent with `_meta` on other MCP types. Not governed by `payloadSchema`.                                                                                    |
 
 `eventId` identifies the upstream event and enables client-side deduplication within a subscription, for example across polls after a crash and restart. It is assigned by the server. When the upstream source provides a stable event identifier (a Stripe `evt_*`, a GitHub delivery GUID, a Kafka offset, a Gmail message ID), the server SHOULD use that value as `eventId`. The same upstream event surfaced by more than one path, such as a webhook emit and a poll backfill, then carries the same `eventId`, and deduplication works. Deduplication is scoped to a subscription (its `name` and `arguments`), whichever delivery mode carries it. One upstream event can match several subscriptions, such as "messages in this channel" and "messages from this person", and then arrives on each with the same `eventId`. Each subscription receives it: the same `eventId` on two different subscriptions is not a duplicate. A server SDK generates an `eventId` only when the author supplies none.
 
@@ -392,6 +390,8 @@ The callback URL does not need to be the client itself. A common deployment is a
 Upstream → MCP Server → webhook POST → Forward Proxy ← Client (poll or push)
 ```
 
+The default profile uses signed JSON deliveries as shown below. For an endpoint that accepts structured CloudEvents, the client can instead select the [CloudEvents webhook profile](#cloudevents-webhook-profile). Both profiles use the same MCP methods, subscription lifetimes and recovery rules.
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -402,7 +402,7 @@ sequenceDiagram
     SDK->>Server: events/subscribe {name, arguments, delivery: {url, secret}, cursor, ttlMs}
     Server-->>SDK: {id, refreshBefore, cursor, truncated}
     loop as events occur
-        Server->>Hook: POST CloudEvent (application/cloudevents+json) + Standard Webhooks signature
+        Server->>Hook: POST {eventId, name, timestamp, data, cursor} + Standard Webhooks signature
         Hook-->>Server: 200 OK
         Hook--)SDK: deliver event (implementation-defined,<br/>e.g. forward proxy → poll/push)
     end
@@ -419,6 +419,10 @@ sequenceDiagram
 #### Subscribing: `events/subscribe`
 
 Unlike poll and push, webhook delivery needs an explicit subscribe step, because the server has to know where to POST events. `events/subscribe` is idempotent: calling it again with the same subscription key (see [Subscription identity](#subscription-identity)) refreshes the TTL and updates the mutable fields. This is how clients keep subscriptions alive.
+
+Omitting `delivery.profile` selects the default profile. To select CloudEvents, set `delivery.profile` to `"cloudevents"` and omit `delivery.secret`. Clients MUST NOT request a profile that the server has not advertised in `webhookProfiles`.
+
+On subscribe, refresh and unsubscribe, the server MUST validate `delivery.profile` before looking up or modifying a subscription. It MUST reject an invalid or unrecognized value, including explicit `null`, with `InvalidParams`. For a recognized profile that the server does not support, it MUST return `Unsupported` (`data.feature: "webhookProfile"`, `data.value` set to the requested value). Clients and servers MUST NOT silently substitute a different profile.
 
 ```jsonc
 {
@@ -452,13 +456,13 @@ Unlike poll and push, webhook delivery needs an explicit subscribe step, because
 ```
 
 - `events/subscribe` is used only for webhook delivery. Poll and push do not need it.
-- `delivery.secret` is REQUIRED. The client supplies the HMAC signing secret, and the server never generates one. The value MUST be a Standard Webhooks symmetric secret: the literal prefix `whsec_` followed by the base64 encoding of 24 to 64 random bytes. Servers MUST reject other values with `InvalidParams`. Client SDKs SHOULD generate the secret for the application, and SHOULD NOT expose an interface that encourages hand-picked values.
-- `id` (response only) is a server-derived handle for the subscription, deterministic over `(principal, delivery.url, name, arguments)`. The server returns it so that the receiver can route deliveries: it appears in the `X-MCP-Subscription-Id` header on every POST, and in `mcpsubscriptionid` on event deliveries. It is stable across refreshes and server restarts. The client does not generate or send it.
+- `delivery.secret` is REQUIRED for the default profile and MUST NOT be supplied for `cloudevents`. The client supplies the default profile's HMAC signing secret, and the server never generates one. The value MUST be a Standard Webhooks symmetric secret: the literal prefix `whsec_` followed by the base64 encoding of 24 to 64 random bytes. Servers MUST reject a missing, invalid or prohibited secret with `InvalidParams`. Client SDKs SHOULD generate the secret for the application, and SHOULD NOT expose an interface that encourages hand-picked values.
+- `id` (response only) is a server-derived handle for the subscription, deterministic over the [subscription key](#subscription-identity). It is stable across refreshes and server restarts. The client does not generate or send it.
 - `cursor` (request) tells the server where to begin delivery. `null` means "start from now". A non-null value requests replay from that position, and is honored when the event type is backed by a durable upstream. The cursor is owned by the client. The server does not persist a cursor position per subscription across restarts. It computes a safe-to-persist watermark, includes it in each delivered payload (see [Webhook event delivery](#webhook-event-delivery)), and returns the same watermark in each subscribe or refresh response, so the client's cursor advances during quiet periods. Both sources carry the same semantics, so the client persists whichever it received most recently and supplies it on every refresh. If the subscription is live, the supplied cursor is at or behind the server's in-flight position, and the server treats it as a no-op: delivery continues uninterrupted. If the subscription has lapsed or the server has restarted, the cursor becomes the replay point. Clients therefore follow a single rule, which is to always pass the last persisted cursor, and the server is idempotent under it.
 - `cursor` (response) is the same safe-to-persist watermark that the server includes in delivery payloads: a position at or before which everything has been acknowledged or abandoned. Returning it here lets the client's cursor advance during quiet periods when no event POSTs arrive. Without it, a long quiet stretch could leave the client holding a cursor older than the upstream's retention window. When deliveries are in flight, the response cursor is at or behind the upstream head and does not advance past unacknowledged events, so persisting it never skips anything. It is `null` for event types that do not support replay.
 - `ttlMs` (request, optional) is the client's suggested lifetime. `refreshBefore` (response, always present, nullable) is the server's authoritative grant: an ISO 8601 timestamp for when the subscription expires, or `null` for no expiry. Unless it was granted no expiry, the client MUST call `events/subscribe` again with the same subscription key before `refreshBefore` to keep the subscription alive. The server grants a TTL again on each refresh. See [Subscription TTL](#subscription-ttl).
 - `events/subscribe` is idempotent within the caller's subscription scope. If a subscription with the same scoped key exists, the server resets the TTL and updates the mutable fields in place. If the subscription has expired, or the server has restarted and lost it, the server creates a fresh subscription using the supplied cursor.
-- The server holds subscription state (event name, arguments, callback URL, secret, derived `id`) with a TTL per subscription. How durably it holds that state is its own choice, coupled to the TTLs it grants. A server that grants short TTLs can keep everything in memory. If it restarts, clients resubscribe on their next refresh cycle. For event types backed by a durable upstream, the client's persisted cursor recovers events that occurred during the gap. Emit-only event types lose them (see [Appendix A](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md#appendix-a-sdk-guidance-non-normative)). A server that grants long or no-expiry TTLs MUST retain subscriptions for the lifetime it granted, including across restarts.
+- The server holds subscription state (event name, arguments, callback URL, profile, secret if applicable, derived `id`) with a TTL per subscription. How durably it holds that state is its own choice, coupled to the TTLs it grants. A server that grants short TTLs can keep everything in memory. If it restarts, clients resubscribe on their next refresh cycle. For event types backed by a durable upstream, the client's persisted cursor recovers events that occurred during the gap. Emit-only event types lose them (see [Appendix A](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md#appendix-a-sdk-guidance-non-normative)). A server that grants long or no-expiry TTLs MUST retain subscriptions for the lifetime it granted, including across restarts.
 
 #### Subscription TTL
 
@@ -484,17 +488,19 @@ Webhook subscriptions are keyed by a compound **subscription key**, which determ
 
 **Authentication required.** `events/subscribe` and `events/unsubscribe` MUST be called with an authenticated principal. Servers MUST reject calls without an authorized principal with `Forbidden`. Without a principal in the key, the tuple `(delivery.url, name, arguments)` is guessable, and any caller could unsubscribe another tenant or rotate its secret. Unauthenticated MCP servers may offer poll and push, but not webhook.
 
-**Key composition.** The subscription key is `(principal, delivery.url, name, arguments)`. `principal` is the server's canonical identifier for the authenticated subject, such as an OAuth `sub`, an API key ID or a service-account name. `arguments` is compared by canonical-JSON equality. There is no client-generated `id`: a subscription is fully determined by what it listens for, where it delivers and who asked.
+**Key composition.** The default profile keeps the key `(principal, delivery.url, name, arguments)` and its existing ID derivation. For `cloudevents`, the key is `(principal, delivery.url, name, arguments, delivery.profile)`. `principal` is the server's canonical identifier for the authenticated subject, such as an OAuth `sub`, an API key ID or a service-account name. `arguments` is compared by canonical-JSON equality.
 
-All four components are immutable for the subscription's lifetime. A subscribe call with a different value for any of them addresses a different subscription. To change what a subscription listens for or where it delivers, the client calls `events/unsubscribe` for the old one and `events/subscribe` for a new one. This avoids the case where `name` or `arguments` change in place but an upstream listener that the server provisioned stays bound to the old values.
+All key components are immutable for the subscription's lifetime. A change to any component, including the profile, addresses a separate subscription. Clients MUST repeat the original profile selection on refresh and unsubscribe, including omission for the default profile. To migrate, a client can create and verify the new subscription before cancelling the old one, even at the same URL. During overlap, both subscriptions can deliver the same occurrence.
 
-**Derived `id`.** The server computes a deterministic `id` over the key, for example a truncated SHA-256 of the canonical key serialization, and returns it in the subscribe response. It is a routing handle and not a capability. It appears in `X-MCP-Subscription-Id` on every delivery (and in `mcpsubscriptionid` on event deliveries) and MAY be logged. Knowing it does not authorize anything.
+**Rolling upgrades.** Advertise `cloudevents` only once all instances handling subscription operations support it. Before withdrawing support or rolling back, drain outstanding CloudEvents subscriptions and ensure that delayed or retried profile-specific requests cannot be interpreted as default-profile operations. An older instance might otherwise ignore `profile` on unsubscribe and cancel a matching default subscription.
+
+**Derived `id`.** The server computes a deterministic `id` over the key, for example a truncated SHA-256 of the canonical key serialization, and returns it in the subscribe response. It is a routing handle and not a capability. It appears in `X-MCP-Subscription-Id` on default deliveries and in `mcpsubscriptionid` on CloudEvents deliveries and MAY be logged. Knowing it does not authorize anything.
 
 On an idempotent subscribe against an existing key, the server updates the remaining fields as follows:
 
 | Field             | Behavior on an existing subscription                                                                                                                                                                                                                                                                                                                              |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `delivery.secret` | Replaced. To rotate, the client supplies a new value on refresh. The server SHOULD dual-sign (Standard Webhooks multi-signature) with the old and new secrets for a short grace window, so that in-flight deliveries verify under either.                                                                                                                         |
+| `delivery.secret` | Default profile only. To rotate, the client supplies a new value on refresh. The server SHOULD dual-sign (Standard Webhooks multi-signature) with the old and new secrets for a short grace window, so that in-flight deliveries verify under either.                                                                                                             |
 | `cursor`          | The server treats the supplied value as the client's last persisted position. If the subscription is live and the cursor is at or behind the current in-flight position, this is a no-op. If the subscription has lapsed or the server restarted, delivery starts or restarts from this position. The server does not store the value beyond initiating delivery. |
 | TTL               | Granted again. The refresh carries a `ttlMs` suggestion, which may differ, and the server returns a fresh `refreshBefore` under the same rules as the initial subscribe. A client can therefore lengthen or shorten its refresh cadence, or convert a no-expiry subscription back to a finite one by suggesting a finite `ttlMs`.                                 |
 | `active`          | Set to `true`. A successful refresh is the client's liveness signal. If delivery had been suspended (`active: false` in `deliveryStatus`) because of repeated failures, the server resumes retrying pending events.                                                                                                                                               |
@@ -503,55 +509,40 @@ On an idempotent subscribe against an existing key, the server updates the remai
 
 #### Webhook event delivery
 
-The server POSTs each event occurrence to the callback URL as a single structured JSON [CloudEvent](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md) ([JSON Event Format](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/formats/json-format.md)) with media type `application/cloudevents+json` (the CloudEvents JSON batch format MUST NOT be used):
+In the default profile, the server POSTs events to the callback URL as shown below. The [CloudEvents webhook profile](#cloudevents-webhook-profile) uses the same watermark, acknowledgement, bounded retry and suspension model, subject to its own HTTP response rules.
 
 ```
 POST https://proxy.example.com/hooks/client123
-Content-Type: application/cloudevents+json
+Content-Type: application/json
 webhook-id: msg_2KWPBgLlAfxdpx2AI54pPJ85f4W
 webhook-timestamp: 1739980800
 webhook-signature: v1,<base64 HMAC-SHA256(secret, "msg_2KWPBgLlAfxdpx2AI54pPJ85f4W.1739980800." + body)>
 X-MCP-Subscription-Id: sub_a3f1c8e2b0d49f7e
 
 {
-  "specversion": "1.0",
-  "id": "evt_789",
-  "source": "https://mcp.example.com/tenants/acme/pagerduty",
-  "type": "com.example.incident.created",
-  "time": "2026-02-19T16:00:00Z",
-  "datacontenttype": "application/json",
-  "dataschema": "https://mcp.example.com/schemas/incident.created/v1",
-  "mcpsubscriptionid": "sub_a3f1c8e2b0d49f7e",
-  "mcpcursor": "cursor_xyz",
+  "eventId": "evt_789",
+  "name": "incident.created",
+  "timestamp": "2026-02-19T16:00:00Z",
   "data": {
     "incidentId": "INC-1234",
     "title": "Database connection pool exhausted",
     "severity": "P1"
-  }
+  },
+  "cursor": "cursor_xyz"
 }
 ```
 
-- **CloudEvents attributes.** Each event delivery MUST be a valid CloudEvents 1.0 JSON object with the following mapping:
-  - `specversion` (required): `"1.0"`.
-  - `id` (required CloudEvents `String`): the occurrence's `eventId`.
-  - `source` (required non-empty `URI-reference`): identifies the event producer or context, chosen by the server (distinguishing tenant or upstream scope on multi-tenant servers) so that `(source, id)` is unique for each distinct CloudEvent ([CloudEvents v1.0.2](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#id)). When forwarding an existing upstream CloudEvent unchanged, the server SHOULD preserve its original `source`, `id`, and `type` (advertising that `type` via `cloudEventsType` when it differs from `name`).
-  - `type` (required CloudEvents `String`): MUST equal the event descriptor's `cloudEventsType` if present in `events/list`, and otherwise `name`. Every webhook event delivered for a descriptor carries that single advertised `type`, so routers can configure filters from `events/list`. A server that forwards multiple upstream CloudEvents types unchanged MUST expose a separate descriptor for each rather than varying `type` dynamically under one descriptor.
-  - `time` (required CloudEvents `Timestamp`): the occurrence's `timestamp`, formatted per [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339).
-  - `data` (required JSON object): the domain payload conforming to `payloadSchema`, serialized directly as the `data` member (never `data_base64`). Unmapped occurrence `_meta` is not copied.
-  - `dataschema` (optional CloudEvents `URI`, an [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986#section-4.3) absolute-URI): the server SHOULD include `dataschema` when it has a stable URI identifying the schema of the delivered `data` (such as a URN or schema-registry URL). On unchanged passthrough of an upstream CloudEvent, the server SHOULD preserve `dataschema`; if a transformation makes the upstream schema inaccurate, it MUST NOT copy it.
-  - `mcpsubscriptionid` (required CloudEvents `String` extension attribute): MUST equal the subscription's derived `id` (and therefore `X-MCP-Subscription-Id`); `X-MCP-Subscription-Id` supports secret lookup before parsing the body, while `mcpsubscriptionid` keeps the subscription associated with its event and `mcpcursor` when the CloudEvent is stored or forwarded. It is scoped to the issuing MCP server and is not authorization.
-  - `mcpcursor` (optional CloudEvents `String` extension attribute): the subscription's **safe-to-persist watermark** (`cursor`): a position such that every event at or before it has been acknowledged by the endpoint or abandoned by the server. The server computes it from its in-memory retry queue, and does not include `cursor_N` in event N's delivery until the events at positions before N have been acknowledged or given up on. Computing this requires the server to hold, per active subscription, the upstream position and acknowledgement status of in-flight events. This is in-memory, TTL-scoped state that is lost on restart and rebuilt by a client refresh, but it is bookkeeping per subscription that a server SDK has to implement. The server MUST include `mcpcursor` when the watermark is non-null, MUST issue webhook cursors that are valid CloudEvents `String` values and round-trip unchanged, and SHOULD omit `mcpcursor` when `cursor` is `null` (for example on event types that do not support replay). A receiver MUST preserve a present string watermark verbatim, including the empty string (`""`); only an omitted or JSON `null` `mcpcursor` means no watermark (`cursor: null`). An MCP-aware gateway providing recovery MUST preserve that distinction when forwarding. The client persists every watermark it receives, and the most recently received value is always safe to supply on refresh. The endpoint MUST make `mcpcursor` and `id` (`eventId`) available to the consuming client by whatever channel it uses to forward events, because cursor-based recovery on resubscribe depends on the client receiving and persisting the value.
-  - **String constraints.** `id`, `type`, and `mcpsubscriptionid` MUST be non-empty CloudEvents `String` values. Those attributes and any non-null `mcpcursor` MUST satisfy the CloudEvents `String` character rules (no control characters in `U+0000`..`U+001F` or `U+007F`..`U+009F`, noncharacters, or unpaired surrogates), so that gateways can re-encode the event across protocol bindings without loss.
-- **Headers and verification.** Deliveries follow the [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md) signature scheme (see [Signature scheme](#webhook-security)). `X-MCP-Subscription-Id` carries the subscription `id` so that the receiver can select the correct secret before parsing the body (see [Endpoint verification](#webhook-security) for the first-subscribe `verification` exception). The receiver selects the secret using `X-MCP-Subscription-Id`, MUST verify `webhook-signature` over the raw body bytes before processing, SHOULD reject deliveries whose `webhook-timestamp` is more than 5 minutes old, validates the `Content-Type` and body shape (see [Non-event webhook bodies](#non-event-webhook-bodies)), and on `application/cloudevents+json` event deliveries MUST verify that `mcpsubscriptionid` equals `X-MCP-Subscription-Id`, rejecting any mismatch before accepting or forwarding the event. Receivers MUST read routing and context attributes (`source`, `type`, `id`, `mcpsubscriptionid`, `mcpcursor`) from the verified JSON body, not from optional `ce-*` header copies. Receivers SHOULD deduplicate retried HTTP requests on `webhook-id`, which identifies the delivered message and not the event; each retry attempt keeps `webhook-id` and regenerates the timestamp and signature.
-- **Event identity and subscription state.** `(source, id)` identifies the CloudEvent independently of subscription or delivery, whereas `mcpsubscriptionid` and `mcpcursor` belong to one MCP subscription's delivery. One upstream event can match two subscriptions and arrive as two deliveries sharing `(source, id)` with different `mcpsubscriptionid` and `mcpcursor` values; both deliveries are processed, and MCP-aware receivers scope deduplication and `mcpcursor` recovery per subscription rather than globally on `(source, id)`.
-- **Delivery model.** The server retries each event independently, with exponential backoff, on non-`2xx` responses. This matches the dominant webhook convention (Stripe, GitHub, Shopify, the Standard Webhooks specification). Concurrent deliveries and retries may therefore arrive out of order. The receiver uses `webhook-id` to discard retried deliveries, and `time` for ordering if it needs it. Because `mcpcursor` is a watermark and not the event's own position, out-of-order arrival does not cause the client to persist an unsafe cursor. Retries are bounded. Servers SHOULD cap both the attempt count and the elapsed retry window, for example 3 to 5 attempts spread over no more than 10 to 15 minutes, and SHOULD NOT retry indefinitely. Time spent with delivery suspended (see below) pauses the window and does not consume it. An event whose retries are exhausted is abandoned for watermark purposes and, where the upstream is durable, can be recovered by cursor replay. A receiver that intentionally rejects a delivery and does not want it retried, for example because it recognizes the event as stale or already processed, responds `410 Gone`. The server MUST treat `410` as a non-retryable failure for that delivery (like `413`, see [Delivery profile](#webhook-security)), without affecting the subscription itself.
+- **Headers.** Deliveries follow the [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md) signature scheme (see [Signature scheme](#webhook-security)). `X-MCP-Subscription-Id` is an MCP-specific header that carries the subscription `id`, so that the receiver can select the correct secret before it parses the body. The receiver MUST verify the signature before processing, SHOULD reject deliveries whose `webhook-timestamp` is more than 5 minutes old, and SHOULD deduplicate on `webhook-id`, which identifies the delivered message and not the event. Each retry attempt keeps the `webhook-id` and regenerates the timestamp and signature.
+- **`eventId`** in the body identifies the upstream event. A receiver that deduplicates by it MUST scope that to the subscription (`X-MCP-Subscription-Id`): the same `eventId` delivered on two subscriptions is two deliveries, and both are processed.
+- **`cursor`** in the body is a **safe-to-persist watermark**: a position such that every event at or before it has been acknowledged by the endpoint or abandoned by the server. The server computes it from its in-memory retry queue. It does not include `cursor_N` in event N's payload until the events at positions before N have been acknowledged or given up on. Computing this requires the server to hold, per active subscription, the upstream position and acknowledgement status of in-flight events. This is in-memory, TTL-scoped state that is lost on restart and rebuilt by a client refresh, but it is bookkeeping per subscription that a server SDK has to implement. The client persists every cursor it receives, and the most recently received value is always safe to supply on refresh. The server MAY send `cursor: null` for event types that do not support replay, in which case there is no recovery point to persist. The endpoint MUST make `cursor` and `eventId` available to the consuming client by whatever channel it uses to forward events, because cursor-based recovery on resubscribe depends on the client receiving and persisting the value.
+- **Delivery model.** The server retries each event independently, with exponential backoff, on non-`2xx` responses. This matches the dominant webhook convention (Stripe, GitHub, Shopify, the Standard Webhooks specification). Concurrent deliveries and retries may therefore arrive out of order. The receiver uses `webhook-id` to discard retried deliveries, and `timestamp` for ordering if it needs it. Because the payload `cursor` is a watermark and not the event's own position, out-of-order arrival does not cause the client to persist an unsafe cursor. Retries are bounded. Servers SHOULD cap both the attempt count and the elapsed retry window, for example 3 to 5 attempts spread over no more than 10 to 15 minutes, and SHOULD NOT retry indefinitely. Time spent with delivery suspended (see below) pauses the window and does not consume it. An event whose retries are exhausted is abandoned for watermark purposes and, where the upstream is durable, can be recovered by cursor replay. A receiver that intentionally rejects a delivery and does not want it retried, for example because it recognizes the event as stale or already processed, responds `410 Gone`. The server MUST treat `410` as a non-retryable failure for that delivery (like `413`, see [Delivery profile](#webhook-security)), without affecting the subscription itself.
 - **Acknowledgement semantics.** A `2xx` response from the webhook endpoint signals that the event has been accepted and the server need not retry it. The endpoint SHOULD NOT return `2xx` until the event has been durably persisted or forwarded. An endpoint that acknowledges an event and then loses it leaves recovery dependent on the client's last persisted cursor, which may predate the lost event. At-least-once delivery in webhook mode holds between server and endpoint. End-to-end delivery to the agent depends on the endpoint honoring this contract. How long the server waits for the response before it treats the attempt as failed (`lastError: "timeout"`) and retries is a server implementation detail and not a protocol parameter. A timeout on the order of 5 seconds is common. Endpoints SHOULD therefore respond quickly: durably accept the event by persisting or enqueueing it, return `2xx`, and do heavier processing asynchronously.
 - **Subscribe and delivery race.** Because the secret is supplied by the client, the receiver can verify the very first delivery. There is no window in which a delivery arrives before the receiver knows the secret. A receiver that gets a delivery for an `id` it has not yet been told to route, for example because the subscribe response has not propagated to the gateway, SHOULD return a retryable status (`503` or `425 Too Early`). The server's retry and backoff redelivers once the receiver is ready. `webhook-id` deduplication and cursor replay make this safe. This guidance covers event deliveries and the `gap` and `terminated` envelopes. It does not cover a `verification` envelope, which on a first subscribe always arrives before the receiver has been given the `id` (see [Endpoint verification](#webhook-security)).
 - **Suspension.** After repeated failures, at a server-defined threshold, the server MAY suspend delivery (`deliveryStatus.active: false`). As implementation guidance, base suspension on a sustained failure rate over a meaningful sample and not on a fixed failure count. An example is a delivery failure rate above 95% over a rolling 60-minute window with a minimum of 100 delivery attempts. A brief endpoint blip then does not suspend a healthy subscription, and a low-traffic subscription is not suspended on a handful of failures. A later successful refresh reactivates the subscription (sets `active: true`), and the server resumes retrying pending events. If the client never refreshes, the subscription expires at its TTL. A no-expiry subscription has no such backstop: the server MAY drop it after sustained delivery failure, and SHOULD attempt a `terminated` envelope when it does (see [Subscription TTL](#subscription-ttl)).
 
 #### Non-event webhook bodies
 
-In addition to CloudEvent occurrence deliveries (`application/cloudevents+json`), the server POSTs MCP control envelopes to the callback URL with `Content-Type: application/json`. Control envelopes MUST NOT contain a `specversion` member. Receivers MUST distinguish event deliveries from control envelopes by HTTP media type (`application/cloudevents+json` versus `application/json`, ignoring media-type parameters such as `charset`) and validate the corresponding body shape, rejecting any media-type/body mismatch (for example, `application/json` containing `specversion`, or `application/cloudevents+json` lacking `"specversion": "1.0"`). Receivers MUST NOT treat the presence of a top-level `type` field alone as indicating a control envelope, because structured CloudEvents also carry a top-level `type` attribute (whose value could itself be `"gap"`, `"terminated"`, or `"verification"`). Control envelopes are signed and carry the same headers as event deliveries (the Standard Webhooks headers and `X-MCP-Subscription-Id`), and carry a top-level `type` discriminator (`"gap"`, `"terminated"` or `"verification"`) rather than CloudEvents attributes. `webhook-id` for a control envelope is a per-message identifier of the form `msg_<type>_<random>`, so that receivers can deduplicate retries. The endpoint MUST forward `gap` and `terminated` envelopes to the consuming client by the same channel it uses to forward events. A `verification` envelope is consumed by the endpoint itself, which answers it in the HTTP response, and is not forwarded. The client learns the outcome from the `events/subscribe` result.
+In addition to `EventOccurrence` bodies, the default profile POSTs control envelopes to the callback URL. A body with a top-level `type` field is a control envelope, and a body without one is an `EventOccurrence`. Control envelopes are signed and carry the same headers as event deliveries (the Standard Webhooks headers and `X-MCP-Subscription-Id`). The body carries a `type` discriminator in place of `eventId` and `data`. `webhook-id` for a control envelope is a per-message identifier of the form `msg_<type>_<random>`, so that receivers can deduplicate retries. The endpoint MUST forward `gap` and `terminated` envelopes to the consuming client by the same channel it uses to forward events. A `verification` envelope is consumed by the endpoint itself, which answers it in the HTTP response, and is not forwarded. The client learns the outcome from the `events/subscribe` result.
 
 | `type`         | Body                                                                  | Sent when                                                                                                                                                                                                                                                     |
 | -------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -625,6 +616,8 @@ The `events/subscribe` response MAY include a `deliveryStatus` object when it re
 
 #### Webhook security
 
+Both profiles require HTTPS, callback URL validation and endpoint consent. The signed challenge, signing keys, HMAC and gateway rules below describe the default profile. For `cloudevents`, use [Delivery behavior](#delivery-behavior) instead.
+
 **SSRF prevention.** The server MUST validate callback URLs. Servers SHOULD reject URLs whose resolved IP is not globally routable per the [IANA IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/) and [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/) Special-Purpose Address Registries, unless they are explicitly configured to allow them. Illustrative examples are `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `::1`, `fc00::/7` and `fe80::/10`. To prevent DNS rebinding, this validation MUST be performed at delivery time, and not only at subscribe time. The server resolves the hostname, checks the resolved IP against the blocklist, and connects directly to that validated IP, sending the original hostname in the `Host` header and TLS SNI, so that the address cannot change between the check and the connection. Validation at subscribe time alone is insufficient, because a rebinding attacker returns a public IP at subscribe time and a private IP at delivery time. Webhook delivery requests MUST NOT follow HTTP redirects, because a redirect can target an internal address that bypasses the blocklist. Servers MAY additionally maintain an allowlist of permitted callback URL patterns.
 
 **Endpoint verification (anti-flooding).** A client-supplied HMAC secret stops a third party from being _deceived_, because forged deliveries fail verification. It does not stop a third party from being _flooded_: an attacker can subscribe a victim's URL with an attacker-chosen secret, and the victim still receives every POST. A server therefore MUST NOT begin delivering to a callback URL until the endpoint's intent to receive deliveries is confirmed, by **one of**:
@@ -644,7 +637,7 @@ Verification is cached per `(principal, url)`. A successful handshake, allowlist
 
 **TLS requirement.** Callback URLs MUST use `https://`. Servers MUST reject `events/subscribe` with a non-`https` `delivery.url` (`InvalidParams`). Event payloads, and the `delivery.secret` sent in the subscribe request, would otherwise transit in cleartext.
 
-**Signature scheme (Standard Webhooks profile).** MCP webhook delivery is a profile of [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md).
+**Signature scheme (Standard Webhooks profile).** Default webhook delivery is a profile of [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md).
 
 - Every delivery MUST include `webhook-id`, `webhook-timestamp` and `webhook-signature`. `webhook-id` identifies the delivered message. The server generates it: it is high-entropy, unique per message (one event on one subscription, or one control envelope), reused across retries of that message, and consists only of ASCII letters, digits, `_` and `-`. It MUST NOT be derived from `eventId`, which comes from the upstream, may not be header-safe, and is shared by every subscription the event matches. Control envelopes use the form `msg_<type>_<random>`. `webhook-timestamp` is the Unix timestamp of the request in seconds.
 - The signature is `HMAC-SHA256(secret, webhook-id + "." + webhook-timestamp + "." + body)`, encoded as base64 with a `v1,` prefix. `body` is the raw HTTP request body bytes exactly as received, before any parsing or re-serialization. The `webhook-id + "." + webhook-timestamp + "."` prefix is UTF-8. `secret` is the base64-decoded bytes of the value after the `whsec_` prefix.
@@ -657,19 +650,116 @@ Verification is cached per `(principal, url)`. A successful handshake, allowlist
 
 **Secret rotation.** The client supplies a new `delivery.secret` on a refresh call, and the idempotent upsert replaces it. The server SHOULD dual-sign deliveries with both the old and new secrets for a short grace window, so that in-flight deliveries verify under either. There is no server-initiated rotation.
 
-**Authentication to the callback endpoint.** HMAC is the only authentication mechanism this extension defines between the MCP server and the callback endpoint. This matches the dominant pattern for product webhooks (Stripe, GitHub, Slack and Twilio all authenticate deliveries with HMAC alone), and keeps the server's credential surface per subscription to a single secret.
+**Authentication to the callback endpoint.** The default profile uses HMAC to authenticate deliveries to the callback endpoint. This matches the dominant pattern for product webhooks (Stripe, GitHub, Slack and Twilio all authenticate deliveries with HMAC alone), and keeps the server's credential surface per subscription to a single secret.
 
-HMAC is verified by application code after the request has been routed. It does not help if the callback URL sits behind infrastructure that requires transport-level authentication before routing, such as an API gateway that demands `Authorization: Bearer`, a cloud endpoint that requires a platform-issued identity token, or an mTLS-only mesh. For those deployments, point the callback at a forward proxy under the tenant's control. The proxy presents a public endpoint to the MCP server, terminates HMAC, and re-authenticates to downstream services with whatever mechanism the internal network requires. This extension does not provide a way to pass through bearer tokens, perform an OAuth client-credentials grant, or attach OIDC identity tokens on the tenant's behalf. These may be considered for a future revision if deployment experience warrants it.
+HMAC is verified by application code after the request has been routed. It does not help if the callback URL sits behind infrastructure that requires transport-level authentication before routing, such as an API gateway that demands `Authorization: Bearer`, a cloud endpoint that requires a platform-issued identity token, or an mTLS-only mesh. For those deployments, a forward proxy under the tenant's control can terminate HMAC and re-authenticate to downstream services. A compatible destination can instead use the [CloudEvents webhook profile](#cloudevents-webhook-profile).
 
 **Delivery profile (for WAF and private-cloud deployments).** Gateways are commonly fronted by a WAF, API gateway or ingress controller that needs static rules to admit legitimate deliveries. Such infrastructure can rely on the following invariants:
 
 - **Method.** Deliveries are HTTP `POST` only.
-- **Content-Type.** `application/cloudevents+json` for event deliveries, and `application/json` for control envelopes (each with optional media-type parameters such as `charset=utf-8`).
+- **Content-Type.** `application/json`.
 - **Required headers.** `webhook-id`, `webhook-timestamp`, `webhook-signature` and `X-MCP-Subscription-Id` are present on every delivery. A WAF MAY drop requests that are missing any of them as a cheap pre-filter. HMAC remains the actual security boundary.
 - **Body size.** Servers SHOULD keep delivery bodies at or under 256 KiB, consistent with [Payload minimality](#payload-minimality). Receivers and intermediaries MAY reject larger bodies with `413 Payload Too Large`. Servers MUST treat `413` as a non-retryable failure for that event.
 - **TLS.** `https` is mandatory for `delivery.url`. Intermediaries MAY terminate TLS. Nothing in the verification path depends on end-to-end TLS, because the HMAC covers the raw body and timestamp.
 - **User-Agent.** Not specified by this extension. A standard MCP user-agent format is under discussion in [SEP-1336](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/1336). If it is adopted, webhook deliveries would follow it. WAF rules SHOULD NOT rely on user-agent matching as a security control in any case.
 - **Source IP allowlisting.** This is defence in depth and not the security boundary. A server MAY publish its egress ranges on its Server Card, in the `egressIpRanges` member of `remotes[].extensionsInfo["io.modelcontextprotocol/events"].webhooks`, as an array of CIDR strings. This location depends on [ext-server-card#55](https://github.com/modelcontextprotocol/ext-server-card/pull/55). Servers that do not publish a Server Card SHOULD document their egress ranges out of band. Gateways that cannot obtain stable ranges (serverless, dynamic NAT) rely on HMAC alone, which is sufficient.
+
+#### CloudEvents webhook profile
+
+An event router can receive occurrences and subscription notices without parsing MCP envelopes. For example, a client subscribing to P1 incidents can use the following request when the server advertises `webhookProfiles: ["cloudevents"]`:
+
+```jsonc
+{
+  "jsonrpc": "2.0",
+  "method": "events/subscribe",
+  "id": 4,
+  "params": {
+    "name": "incident.created",
+    "arguments": { "severity": "P1" },
+    "delivery": {
+      "mode": "webhook",
+      "profile": "cloudevents",
+      "url": "https://router.example.com/incidents"
+    }
+  }
+}
+```
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SDK as Client SDK
+    participant Server as MCP Server
+    participant Hook as Event Router
+
+    SDK->>Server: events/subscribe (profile: cloudevents)
+    opt No prior verified consent
+        Server->>Hook: OPTIONS with WebHook-Request-Origin
+        Hook-->>Server: WebHook-Allowed-Origin and WebHook-Allowed-Rate
+    end
+    Server-->>SDK: Subscription ID, refresh deadline and cursor
+    loop Occurrences and subscription notices
+        Server->>Hook: POST CloudEvent with Authorization
+        Hook-->>Server: 202 Accepted
+        Hook--)SDK: Forward CloudEvent (implementation-defined)
+    end
+    SDK->>Server: events/unsubscribe (same URL and profile)
+    Server-->>SDK: Acknowledgement
+```
+
+##### Event representation
+
+Each delivery MUST contain one [CloudEvent 1.0](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md) in [structured JSON](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/formats/json-format.md), not a batch. For example, after an `OPTIONS` grant:
+
+```
+POST https://router.example.com/incidents
+Content-Type: application/cloudevents+json
+Authorization: Bearer <destination-token>
+WebHook-Request-Origin: mcp.example.com
+
+{
+  "specversion": "1.0",
+  "source": "https://mcp.example.com/tenants/acme/pagerduty",
+  "id": "evt_789",
+  "type": "com.example.incident.created",
+  "time": "2026-02-19T16:00:00Z",
+  "datacontenttype": "application/json",
+  "dataschema": "https://schemas.example.com/incident-created/v1",
+  "mcpsubscriptionid": "sub_f61b7d23",
+  "mcpcursor": "cursor_xyz",
+  "data": { "incidentId": "INC-1234", "severity": "P1" }
+}
+```
+
+- `specversion` MUST be `"1.0"` and `datacontenttype` MUST be `"application/json"`. `time` MUST carry the occurrence's `timestamp` or the time of the notice in RFC 3339 format.
+- `source` identifies the producer context, distinguishing upstream or tenant scopes as needed. `id` SHOULD preserve the upstream `eventId` when it satisfies [CloudEvents identity requirements](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md#id). When forwarding an unchanged CloudEvent, the server SHOULD preserve its `source`, `id` and `type`. If a transformation produces a distinct event requiring independent processing, the producer MUST ensure the resulting `(source, id)` is unique.
+- For occurrences, `type` MUST be the effective `cloudEventsType` from [Listing Available Events](#listing-available-events). `data` MUST be the JSON object conforming to `payloadSchema`, not an MCP envelope. Unmapped occurrence `_meta` is not forwarded.
+- The server SHOULD include `dataschema` when it has a stable URI identifying the schema of the delivered `data`. It SHOULD preserve an upstream `dataschema` when accurate and MUST NOT copy it if a transformation makes it inaccurate.
+- `mcpsubscriptionid` is a REQUIRED CloudEvents `String` extension containing the server-derived subscription `id`.
+- For occurrences, `mcpcursor` carries the subscription's [safe-to-persist watermark](#webhook-event-delivery). The server MUST include the cursor unchanged, including `""`, and MUST omit `mcpcursor` when no replay position is available. Receivers MUST treat an explicit JSON `null` as absent. Servers MUST issue values representable as CloudEvents strings.
+
+The server MUST send `gap` and `terminated` as CloudEvents with the reserved types below. Each notice has its own `(source, id)` and the affected `mcpsubscriptionid`. The server MUST omit `mcpcursor` on both notices. A `gap` carries its fresh cursor only in `data.cursor`. The event type's `payloadSchema` does not apply to notices.
+
+| CloudEvents `type` | `data` | Meaning |
+| --- | --- | --- |
+| `io.modelcontextprotocol.events.gap` | `{"cursor":"<fresh>"}` | Persist `data.cursor` and handle the [gap](#cursor-lifecycle) as `truncated: true`. |
+| `io.modelcontextprotocol.events.terminated` | `{"error":{"code":-32024,"message":"Forbidden"}}` | The subscription has ended. `data.error` is the [termination error](#subscription-termination). |
+
+Retries and cursor-based replays of the same CloudEvent MUST preserve its `(source, id)`, including across server restarts. Retries MUST also preserve the original subscription metadata. Delivering the same event on two subscriptions does not change its `(source, id)`. The two deliveries carry different subscription IDs and can have different cursors. MCP clients MUST scope deduplication by `(source, id)` to the subscription. A router that deduplicates before routing can discard a legitimate delivery.
+
+##### Delivery behavior
+
+**Authorization.** The server MUST ensure that the authenticated principal is authorized to use the specified delivery destination and its associated delivery credentials. Endpoint consent alone does not establish this authorization. Reject unauthorized subscriptions with `Forbidden`. The server MUST use token-based [delivery authorization](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/http-webhook.md#3-authorization) in the HTTP `Authorization` header, never in the URL. It MUST NOT forward the client's MCP access token. Provisioning and renewing destination credentials are outside this specification.
+
+**Consent.** Before activating delivery, the server MUST obtain explicit consent for the destination, either verified in advance for this sender or synchronously via the [CloudEvents webhook validation handshake](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/http-webhook.md#4-abuse-protection). The [callback URL checks](#webhook-security) apply to both `OPTIONS` and `POST`. The same verification lifetime and rate limits apply, but cache consent separately from the default profile, scoped to the principal, URL and sender origin. No MCP `verification` envelope is sent.
+
+For the handshake, send `OPTIONS` to the exact callback URL with `WebHook-Request-Origin`. Require a `2xx` response with `WebHook-Allowed-Origin` matching the requested origin or `*`. Honor the granted rate and include the same `WebHook-Request-Origin` on subsequent deliveries. Do not request asynchronous approval. If consent fails, fail `events/subscribe` with `CallbackEndpointError` (`challenge_failed` for a missing or invalid grant, otherwise the applicable connection error).
+
+**Delivery.** The server MUST POST occurrences and notices to `delivery.url` over HTTPS using the [CloudEvents HTTP binding](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/bindings/http-protocol-binding.md) with `Content-Type: application/cloudevents+json`. Senders SHOULD omit media type parameters; receivers MUST ignore them when identifying the format. The default profile's Standard Webhooks signatures and `X-MCP-Subscription-Id` header are not required.
+
+For example, configure a router before subscribing to send only incidents to monitoring, but both incidents and notices to the MCP client. Preserve the subscription ID and cursor on the client path.
+
+The existing [webhook acknowledgement and retry rules](#webhook-event-delivery), including the non-retryable handling of [`413 Payload Too Large`](#webhook-security), apply subject to [CloudEvents webhook response semantics](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/http-webhook.md#22-delivery-response). In particular, `202` means accepted, not processed. On `429`, the sender MUST honor `Retry-After` before further requests to the rate-limited destination. Unlike the default profile, `410` indicates a retired target: the sender SHOULD stop further notifications to that target, not just retries of this delivery. Before resuming delivery to a retired endpoint, the server MUST obtain its consent again.
 
 #### Unsubscribing: `events/unsubscribe`
 
@@ -688,7 +778,7 @@ HMAC is verified by application code after the request has been routed. It does 
 }
 ```
 
-`events/unsubscribe` resolves the subscription with the same key as `events/subscribe`: `(principal, delivery.url, name, arguments)`. The client supplies `name`, `arguments` and `delivery.url`, and `principal` comes from the authorization layer. The derived `id` is not accepted as input. The result is an empty `Result`.
+`events/unsubscribe` resolves the same [subscription key](#subscription-identity) as `events/subscribe`. The client supplies `name`, `arguments` and `delivery.url`, plus `delivery.profile` if selected. For the CloudEvents example above, `delivery` is `{"url":"https://router.example.com/incidents","profile":"cloudevents"}`. The authenticated principal comes from the authorization layer. The derived `id` is not accepted as input. The result is an empty `Result`.
 
 `events/unsubscribe` is used only for webhook delivery. Poll subscriptions are implicit: the client stops polling to unsubscribe. Push subscriptions are scoped to the `events/stream` request: the client closes or cancels it to unsubscribe.
 
@@ -696,11 +786,11 @@ HMAC is verified by application code after the request has been routed. It does 
 
 Cursors are opaque strings managed by the server. They represent a position in the event stream.
 
-**Replay is optional per event type.** A server MAY omit a replay position in any delivery (`cursor: null` in a poll result or a push `notifications/events/event` or `notifications/events/active`, or omitting `mcpcursor` on a webhook CloudEvent) when the event type does not support replay. This is typically because the upstream is push-only and has no addressable history. A client that receives `cursor: null` (or no `mcpcursor`) MUST NOT attempt to persist or replay from it. On reconnect or resubscribe it sends `cursor: null` (start from now), and accepts that events during the gap cannot be recovered. Servers SHOULD be consistent: an event type that ever returns a non-null cursor SHOULD always do so, and one that returns `null` SHOULD always return `null`. Clients can then branch once at subscribe time and not on every delivery.
+**Replay is optional per event type.** A server MAY return `cursor: null` in any delivery (a poll result, a push `notifications/events/event` or `notifications/events/active`, a webhook payload) when the event type does not support replay. This is typically because the upstream is push-only and has no addressable history. A client that receives `cursor: null` MUST NOT attempt to persist or replay from it. On reconnect or resubscribe it sends `cursor: null` (start from now), and accepts that events during the gap cannot be recovered. Servers SHOULD be consistent: an event type that ever returns a non-null cursor SHOULD always do so, and one that returns `null` SHOULD always return `null`. Clients can then branch once at subscribe time and not on every delivery.
 
 **Initial cursor.** Passing `cursor: null` in any mode means "start from now". The server returns a fresh cursor for the current position, or `null` if the event type does not support replay. No historical events are replayed.
 
-**Absent means `null`.** `cursor` is optional and nullable everywhere it appears (`mcpcursor` on webhook CloudEvents): in requests, responses and delivered payloads. An absent `cursor` field MUST be treated identically to an explicit `cursor: null`. A sender MAY omit the field in place of writing `null`, and a receiver MUST NOT fail because it is missing. This holds in both directions. An emit-only server with no replay history can simply never emit the field, a client with nothing persisted can omit it on subscribe or poll, and both remain conformant.
+**Absent means `null`.** `cursor` is optional and nullable everywhere it appears: in requests, responses and delivered payloads. An absent `cursor` field MUST be treated identically to an explicit `cursor: null`. A sender MAY omit the field in place of writing `null`, and a receiver MUST NOT fail because it is missing. This holds in both directions. An emit-only server with no replay history can simply never emit the field, a client with nothing persisted can omit it on subscribe or poll, and both remain conformant.
 
 **Cursor advancement without events.** The client's persisted cursor has to advance during quiet periods, so that it does not fall outside the upstream's retention window when nothing is happening. Poll covers this inherently, because every response carries `cursor`, including when `events` is empty. For push, the heartbeat carries `cursor`. For webhook, each `events/subscribe` refresh response carries `cursor`. In all three the value is safe to persist. For webhook it is the same watermark as in delivery payloads, and is never ahead of unacknowledged events. The client persists it exactly as it would a cursor from a delivered event.
 
@@ -717,7 +807,7 @@ Cursors are opaque strings managed by the server. They represent a position in t
 | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Poll    | The result body: `{events:[], cursor:<fresh>, truncated:true, hasMore, nextPollMs}`. Never a JSON-RPC error.                                                                                                                                                                        |
 | Push    | A `notifications/events/active {cursor:<fresh>, truncated:true, _meta.subscriptionId}` is sent, initially and again mid-stream if a gap occurs. Delivery continues on the same stream.                                                                                              |
-| Webhook | The subscribe or refresh response: `{id, refreshBefore, cursor:<fresh>, truncated:true, ...}`. For a gap detected between refreshes, the server POSTs a `{"type":"gap","cursor":"<fresh>"}` control envelope, so that the client learns of it without waiting for the next refresh. |
+| Webhook | The subscribe or refresh response: `{id, refreshBefore, cursor:<fresh>, truncated:true, ...}`. Between refreshes, the server POSTs a `{"type":"gap","cursor":"<fresh>"}` control envelope or the corresponding [CloudEvents notice](#event-representation). |
 
 For event types that do not support replay, where `cursor` is always `null`, `truncated` SHOULD be `false` and clients SHOULD ignore it. There is no position to have advanced past.
 
@@ -729,13 +819,13 @@ A server ends a subscription when the principal's access is revoked (see [Author
 | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Push    | `notifications/events/terminated` on the stream.                                                                                                                                                                         |
 | Poll    | A JSON-RPC error response to the next `events/poll` request.                                                                                                                                                             |
-| Webhook | A signed `{"type":"terminated",...}` envelope POSTed to the callback URL. The subscription no longer exists, so a later refresh is a fresh subscribe, and returns `Forbidden` if the cause of termination still applies. |
+| Webhook | A signed `{"type":"terminated",...}` envelope or the corresponding [CloudEvents notice](#event-representation) POSTed to the callback URL. The subscription no longer exists, so a later refresh is a fresh subscribe, and returns `Forbidden` if the cause of termination still applies. |
 
 ```jsonc
 // Push
 {"jsonrpc":"2.0","method":"notifications/events/terminated","params":{"error":{"code":-32024,"message":"Forbidden","data":{"reason":"Access revoked"}},"_meta":{"io.modelcontextprotocol/subscriptionId":1}}}
 
-// Webhook (POST body)
+// Default webhook profile (POST body)
 {"type":"terminated","error":{"code":-32024,"message":"Forbidden","data":{"reason":"Access revoked"}}}
 ```
 
@@ -746,9 +836,9 @@ A server ends a subscription when the principal's access is revoked (see [Author
 This extension does not provide protocol-level guarantees of event ordering, exactly-once delivery or transactional consistency. There are no logical clocks, sequence numbers or ordering constraints across subscriptions. What it provides is:
 
 - **Cursors** for resumability. The client can pick up where it left off after a disconnect or a crash.
-- **`eventId`** (`id` on webhook CloudEvents) for client-side deduplication within a subscription. The client can detect and discard duplicates that arise during reconnection.
-- **Ordering per subscription.** For poll and push, events within a single subscription are delivered in the order the server produces them. For webhook, delivery order is best-effort: each event is retried independently, so concurrent requests and retries can reorder arrivals. The safe-watermark cursor in each payload (`mcpcursor` on webhook CloudEvents) makes the cursor safe to persist regardless of arrival order. Clients that need ordering use the `timestamp` field (`time` on webhook CloudEvents). No ordering is guaranteed across subscriptions in any mode.
-- **At-least-once delivery** in all three modes when the cursor is backed by a durable upstream and the client replays from its last known cursor on reconnect or restart. Emit-only event types are at-most-once across server restarts, because the in-memory buffer and its cursors do not survive. Exactly-once requires application-level deduplication by `eventId` (`id` on webhook CloudEvents).
+- **Event identity** for client-side deduplication within a subscription: `eventId`, or `(source, id)` for [CloudEvents](#event-representation). The client can detect and discard duplicates that arise during reconnection.
+- **Ordering per subscription.** For poll and push, events within a single subscription are delivered in the order the server produces them. For webhook, delivery order is best-effort: each event is retried independently, so concurrent requests and retries can reorder arrivals. The safe-watermark cursor in each payload makes the cursor safe to persist regardless of arrival order. Clients that need ordering use `timestamp` (`time` for CloudEvents). No ordering is guaranteed across subscriptions in any mode.
+- **At-least-once delivery** in all three modes when the cursor is backed by a durable upstream and the client replays from its last known cursor on reconnect or restart. Emit-only event types are at-most-once across server restarts, because the in-memory buffer and its cursors do not survive. Exactly-once requires application-level deduplication by event identity.
 
 Servers that need stronger guarantees can implement them, because the cursor is opaque and can encode whatever the server needs (see [Rationale](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md#rationale)). Clients and agents should be designed to tolerate out-of-order and duplicate events. Agents that need stronger guarantees should use tools to read authoritative state, and should not rely solely on event payloads.
 
@@ -804,9 +894,9 @@ Webhook deliveries are not MCP requests and carry no `Mcp-Param-*` headers. Head
 
 | Name                    | Code     | Meaning                                                                                                                                                                                                                                             |
 | ----------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `InvalidParams`         | `-32602` | The request is statically invalid: the arguments do not match the event's `inputSchema`, the callback `delivery.url` is malformed or not `https`, or `delivery.secret` is not a valid `whsec_` value. This is the standard JSON-RPC code.           |
+| `InvalidParams`         | `-32602` | The request is statically invalid: the arguments do not match the event's `inputSchema`, `delivery.url` is malformed or not `https`, `delivery.profile` is invalid or unrecognized, or `delivery.secret` is missing, invalid or prohibited by the profile. This is the standard JSON-RPC code. |
 | `NotFound`              | `-32023` | A referenced entity does not exist: an unknown event name, or no subscription that matches the key on `events/unsubscribe`. The method implies which. `data.kind` (`"event"` \| `"subscription"`) MAY disambiguate.                                 |
-| `Forbidden`             | `-32024` | The authenticated principal is not permitted for this combination of event and arguments, or its access was revoked.                                                                                                                                |
+| `Forbidden`             | `-32024` | The authenticated principal is not permitted to subscribe with these arguments or use the requested delivery destination and credentials, or its access was revoked. |
 | `ResourceExhausted`     | `-32025` | A server-imposed limit or quota was reached. `data.limit` names it (for example `"subscriptions"`), and `data.max` MAY give the ceiling.                                                                                                            |
 | `Unsupported`           | `-32026` | The request is well-formed, but a requested capability or option is not supported here, for example a delivery mode that the event type does not offer. `data` identifies it (for example `{ "feature": "deliveryMode", "value": "push" }`).        |
 | `CallbackEndpointError` | `-32027` | A client-supplied callback endpoint failed verification or could not be reached (webhook mode only). `data.reason` is one of the `lastError` categories (`connection_refused`, `timeout`, `tls_error`, `http_4xx`, `http_5xx`, `challenge_failed`). |
@@ -821,7 +911,7 @@ The five new codes are **general-purpose**. They are named for reuse across MCP 
 - The label `io.modelcontextprotocol/events` is reserved for this extension.
 - The `eventsListChanged` field of the `subscriptions/listen` notification filter is reserved for this extension.
 - The HTTP header `X-MCP-Subscription-Id`, and the well-known path `/.well-known/mcp-webhook-receiver.json`, are reserved for this extension.
-- The CloudEvents extension attribute names `mcpsubscriptionid` and `mcpcursor` are reserved for this extension.
+- The CloudEvents types `io.modelcontextprotocol.events.gap` and `io.modelcontextprotocol.events.terminated` are reserved for [subscription notices](#event-representation).
 
 ## Security Considerations
 
@@ -836,11 +926,11 @@ The table lists the threats this extension is designed to defend against, and th
 | Unauthorized subscription, or continued delivery after access is revoked                                  | A permission check at subscribe time (`Forbidden`), periodic re-verification at delivery time, and a `terminated` signal that ends the subscription when access is lost. ([Authorization](#authorization))                                                                    |
 | Treating event receipt as authority to act                                                                | Action-time authorization: the agent's response to an event goes through normal MCP authorization, and receipt grants no privilege. ([Authorization](#authorization))                                                                                                         |
 | SSRF and DNS rebinding (the server coerced into requesting internal hosts)                                | IP validation at delivery time against the IANA special-purpose registries, connecting to the validated IP with the original Host and SNI, and no redirects. Optionally a callback-URL allowlist. ([SSRF prevention](#webhook-security))                                      |
-| Reflection and amplification DDoS (an attacker subscribes a victim's URL)                                 | Mandatory endpoint verification before delivery is activated, cached per `(principal, url)`, with subscribe and per-destination rate limits. ([Endpoint verification](#webhook-security))                                                                                     |
-| Forged or spoofed deliveries (the endpoint deceived into processing fake events)                          | A per-subscription HMAC (Standard Webhooks `v1,`), which the receiver verifies before processing. ([Signature scheme](#webhook-security))                                                                                                                                     |
-| Server impersonation (the endpoint cannot tell which server sent a delivery)                              | Optional asymmetric signing (`v1a,`) with the public key anchored to the server's trusted origin, so that gateways can allowlist known servers. ([Server identity](#webhook-security))                                                                                        |
-| Replay of captured deliveries                                                                             | A `webhook-timestamp` freshness window (reject after 5 minutes), `webhook-id` deduplication, and a single-use, short-lived challenge nonce. ([Signature scheme, Endpoint verification](#webhook-security))                                                                    |
-| Leakage of a signing secret                                                                               | Secrets per subscription limit the blast radius. Rotation is client-driven with a dual-sign grace window, and asymmetric signing is optional defence in depth. ([Secret rotation, Server identity](#webhook-security))                                                        |
+| Reflection and amplification DDoS (an attacker subscribes a victim's URL)                                 | Verify consent before activation for the [default](#webhook-security) or [CloudEvents](#delivery-behavior) profile, with subscribe and per-destination rate limits. |
+| Forged or spoofed deliveries (the endpoint deceived into processing fake events)                          | The default profile verifies a per-subscription [HMAC](#webhook-security). CloudEvents uses [destination authorization](#delivery-behavior) over HTTPS, not a per-message signature. |
+| Server impersonation (the endpoint cannot tell which server sent a delivery)                              | The default profile supports optional asymmetric signing (`v1a,`) with a trusted public key. CloudEvents `source` is not proof of sender identity. |
+| Replay of captured deliveries                                                                             | The default profile uses `webhook-timestamp`, `webhook-id` and a single-use challenge. CloudEvents supports [per-subscription deduplication](#event-representation), not a signed freshness check. |
+| Leakage of a signing secret                                                                               | The default profile uses per-subscription secrets and client-driven rotation with a dual-sign grace window. ([Secret rotation](#webhook-security)) |
 | Eavesdropping in transit (payloads and `delivery.secret`)                                                 | TLS is required. Callback URLs are `https` only, and a non-`https` subscribe is rejected. ([TLS requirement](#webhook-security))                                                                                                                                              |
 | Cross-tenant subscription tampering (guessing the tuple to unsubscribe or rotate another tenant's secret) | Webhook requires an authenticated principal, subscription identity includes `principal`, and the derived `id` is a routing handle that is not a capability. ([Subscription identity](#subscription-identity))                                                                 |
 | Response oracle, or probing internal services through error detail                                        | `deliveryStatus.lastError` is a fixed category string only, and never raw endpoint bodies, headers or status lines. ([Webhook delivery status](#webhook-delivery-status))                                                                                                     |
@@ -862,6 +952,8 @@ Servers SHOULD keep event payloads minimal: enough to identify and triage the ev
 
 ### Authorization
 
+**CloudEvents intermediaries.** A delivery token authorizes publication to an endpoint. It does not authenticate an event after forwarding. Clients relying on a broker for occurrences or subscription notices need a trusted path from the authorized publisher, for example a topic restricted to that publisher. Filtering on `source`, `type` or `mcpsubscriptionid` alone does not provide this assurance.
+
 **Subscribe time.** When the caller is authenticated, the server MUST verify that the principal has permission to subscribe to the requested event type with the given arguments. For example, a Slack server verifies that the user has access to the specified channel. Unauthenticated servers, which may offer poll and push but not webhook, apply whatever server-side policy they choose, including accepting all subscriptions.
 
 **Delivery time.** The server SHOULD periodically re-verify permissions. If the user's access is revoked, for example because they were removed from a Slack channel, the server terminates the subscription with the signal for its mode (see [Subscription Termination](#subscription-termination)).
@@ -876,16 +968,3 @@ This extension does not mandate specific governance mechanisms, but it is design
 - **Policy.** Clients SHOULD support policy evaluation between event receipt and action execution. The policy language is an application concern and not a protocol concern.
 - **Kill switch.** For poll, stop polling. For push, abort the request stream (HTTP) or send `notifications/cancelled` (stdio). For webhook, call `events/unsubscribe` for immediate termination, or stop refreshing and let the subscription expire at its TTL. No-expiry subscriptions have to be unsubscribed explicitly.
 - **Rate limiting.** `nextPollMs` lets servers control polling frequency dynamically, and clients SHOULD respect it. Enterprise deployments may impose additional rate limits.
-
-## Changelog
-
-### Revision `"2"` (proposed; protocol revision `2026-07-28` and later)
-
-- **Breaking change (webhook event deliveries):** Outbound webhook event occurrences (`POST` to `delivery.url`) now use structured JSON [CloudEvents v1.0.2](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md) (`Content-Type: application/cloudevents+json`), carrying the domain payload directly in `data`, `mcpsubscriptionid`, and optional `mcpcursor`, in place of the initial Beta's `EventOccurrence` JSON body (`Content-Type: application/json`). Unmapped `EventOccurrence._meta` keys are no longer carried on webhook deliveries. Servers implementing this revision advertise `"revision": "2"` in `server/discover`.
-- **Additive (`events/list`):** Event descriptors MAY include `cloudEventsType` to advertise a CloudEvents `type` distinct from the MCP event `name`.
-- **Unchanged:** Poll (`events/poll`), push (`events/stream`), `events/subscribe`, `events/unsubscribe`, `application/json` webhook control envelopes (`verification`, `gap`, `terminated`), endpoint verification, Standard Webhooks signing, and retry behavior.
-- **Upgrade guidance:** For a rolling upgrade, update webhook receivers and WAF or gateway rules before switching senders. Receivers need to accept both event formats while both sender revisions are active, and deployments should account for existing or no-expiry subscriptions that continue delivering without rediscovery.
-
-### Initial Beta (`revision` omitted; protocol revision `2026-07-28` and later)
-
-- Initial Beta publication ([SEP-3415](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md)), plus optional descriptor `title`.
