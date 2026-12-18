@@ -36,12 +36,14 @@ export const examples = [
   ["#### Event delivery", ["EventsActiveNotification", "EventNotification", "EventsErrorNotification", "StreamEventsResultResponse"]],
   ["#### Subscribing: `events/subscribe`", ["SubscribeEventsRequest"]],
   ["#### Subscribing: `events/subscribe`", ["SubscribeEventsResult"]],
-  ["#### Webhook event delivery", ["WebhookBody"]],
+  ["#### Webhook event delivery", ["DefaultWebhookBody"]],
   ["#### Webhook delivery status", ["SubscribeEventsResult"]],
   ["#### Webhook delivery status", ["SubscribeEventsResult"]],
   ["#### Webhook delivery status", ["SubscribeEventsResult"]],
+  ["#### CloudEvents webhook profile", ["SubscribeEventsRequest"]],
+  ["##### Event representation", ["CloudEventOccurrence"]],
   ["#### Unsubscribing: `events/unsubscribe`", ["UnsubscribeEventsRequest"]],
-  ["### Subscription Termination", ["EventsTerminatedNotification", "WebhookBody"]],
+  ["### Subscription Termination", ["EventsTerminatedNotification", "DefaultWebhookBody"]],
   ["#### Custom headers from subscription arguments", [["EventType", null, { wrap: true }]]],
 ];
 
@@ -112,7 +114,7 @@ export function codeBlocks(markdown) {
   return blocks;
 }
 
-/** The JSON examples: `jsonc` blocks, and the body of the webhook POST example. */
+/** The JSON examples: `jsonc` blocks and the bodies of webhook POST examples. */
 export function jsonExamples(markdown) {
   return codeBlocks(markdown).flatMap((block) => {
     if (block.lang === "jsonc") return [{ block, text: block.value }];
@@ -133,6 +135,7 @@ export function generateSchema() {
     required: true,
     defaultNumberType: "integer",
     skipLibCheck: true,
+    validationKeywords: ["not"],
   });
   if (!generator) throw new Error("Cannot type-check the schema");
   const own = generator
@@ -271,14 +274,16 @@ export function checkTables(markdown, schema, types) {
     if (!documented.has(field)) problems.push(`EventOccurrence: schema field ${field} is not in the table`);
   }
 
-  const envelopes = new Set(table(markdown, "`type`").map(([type]) => unquote(type)));
-  const schemaEnvelopes = new Set(
-    schema.$defs.WebhookBody.anyOf
-      .map((ref) => schema.$defs[ref.$ref.split("/").pop()].properties.type?.const)
-      .filter(Boolean),
-  );
-  for (const t of envelopes) if (!schemaEnvelopes.has(t)) problems.push(`WebhookBody: envelope ${t} is not in the schema`);
-  for (const t of schemaEnvelopes) if (!envelopes.has(t)) problems.push(`WebhookBody: schema envelope ${t} is not in the table`);
+  for (const [body, header] of [["DefaultWebhookBody", "`type`"], ["CloudEventsWebhookBody", "CloudEvents `type`"]]) {
+    const envelopes = new Set(table(markdown, header).map(([type]) => unquote(type)));
+    const schemaEnvelopes = new Set(
+      schema.$defs[body].anyOf
+        .map((ref) => schema.$defs[ref.$ref.split("/").pop()].properties.type?.const)
+        .filter(Boolean),
+    );
+    for (const t of envelopes) if (!schemaEnvelopes.has(t)) problems.push(`${body}: envelope ${t} is not in the schema`);
+    for (const t of schemaEnvelopes) if (!envelopes.has(t)) problems.push(`${body}: schema envelope ${t} is not in the table`);
+  }
 
   const constants = new Map(
     [...types.matchAll(/export const ([A-Z_]+) = (-\d+);/g)].map(([, name, code]) => [name, Number(code)]),

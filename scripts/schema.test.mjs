@@ -5,6 +5,7 @@ import {
   checkTables,
   examples,
   generateSchema,
+  jsonExamples,
   jsonValues,
   specPath,
   stripJsonc,
@@ -18,7 +19,7 @@ const schema = generateSchema();
 const valid = validators(schema);
 
 test("every JSON example in the specification validates", () => {
-  assert.equal(validateExamples(markdown, schema), 21);
+  assert.equal(validateExamples(markdown, schema), 23);
 });
 
 test("the field, envelope and error tables agree with schema.ts", () => {
@@ -32,7 +33,7 @@ test("a broken example fails with its line in the specification", () => {
 
 test("a new example cannot pass unclassified", () => {
   const added = markdown.replace("### Ordering and Delivery Guarantees", '```jsonc\n{ "x": 1 }\n```\n\n### Ordering and Delivery Guarantees');
-  assert.throws(() => validateExamples(added, schema), /has 18 JSON examples; scripts\/schema\.mjs lists 17/);
+  assert.throws(() => validateExamples(added, schema), /has 20 JSON examples; scripts\/schema\.mjs lists 19/);
 });
 
 test("an example moved under another heading fails", () => {
@@ -45,6 +46,8 @@ test("table drift fails: a field's optionality, a new envelope, an error code", 
   assert.throws(() => checkTables(optional, schema, types), /eventId is optional in the table/);
   const envelope = markdown.replace("| `gap`  ", "| `gone` ");
   assert.throws(() => checkTables(envelope, schema, types), /envelope gone is not in the schema/);
+  const notice = markdown.replace("| `io.modelcontextprotocol.events.gap`", "| `example.gap`");
+  assert.throws(() => checkTables(notice, schema, types), /CloudEventsWebhookBody: envelope example.gap/);
   const code = markdown.replace("| `Forbidden`             | `-32024` |", "| `Forbidden`             | `-32099` |");
   assert.throws(() => checkTables(code, schema, types), /Forbidden \(-32099\)/);
 });
@@ -71,4 +74,68 @@ test("schema constraints from the prose hold", () => {
   const params = { cursor: null, truncated: false, heartbeatMs: 30000 };
   assert.ok(!active({ jsonrpc: "2.0", method: "notifications/events/active", params: { ...params, _meta: {} } }), "push notifications carry the subscription id");
   assert.ok(active({ jsonrpc: "2.0", method: "notifications/events/active", params: { ...params, _meta: { "io.modelcontextprotocol/subscriptionId": 7 } } }));
+});
+
+test("webhook profiles cannot fall back to the other profile's credentials", () => {
+  const delivery = valid("WebhookDelivery");
+  const base = { mode: "webhook", url: "https://router.example.com/incidents" };
+  const secret = `whsec_${Buffer.alloc(32).toString("base64")}`;
+  assert.ok(delivery({ ...base, profile: "cloudevents" }));
+  assert.ok(!delivery(base), "omission still requires a signing secret");
+  assert.ok(!delivery({ ...base, profile: "cloudevents", secret }));
+  assert.ok(!delivery({ ...base, profile: "cloudevents", url: "http://router.example.com" }));
+  for (const profile of [null, "unknown"]) {
+    assert.ok(!delivery({ ...base, profile, secret }));
+    assert.ok(!delivery({ ...base, profile }));
+  }
+});
+
+test("CloudEvents examples agree on the advertised profile and routing type", () => {
+  const messages = jsonExamples(markdown).flatMap(({ text }) => jsonValues(text).map((v) => JSON.parse(v)));
+  const settings = messages.find((m) => m.result?.capabilities).result.capabilities.extensions["io.modelcontextprotocol/events"];
+  const { name, delivery } = messages.find((m) => m.method === "events/subscribe" && m.params.delivery.profile).params;
+  assert.ok(settings.webhookProfiles.includes(delivery.profile));
+  const descriptor = messages.flatMap((m) => m.events ?? []).find((e) => e.name === name);
+  assert.ok(descriptor.delivery.includes("webhook"));
+  const post = messages.find((m) => m.specversion === "1.0");
+  assert.equal(post.type, descriptor.cloudEventsType ?? descriptor.name);
+});
+
+test("unsubscribe accepts the selected profile but not an unknown one", () => {
+  const cancel = valid("UnsubscribeEventsRequestParams");
+  const target = { url: "https://router.example.com/incidents", profile: "cloudevents" };
+  const _meta = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} };
+  const request = { name: "incident.created", delivery: target, _meta };
+  assert.ok(cancel(request));
+  assert.ok(!cancel({ ...request, delivery: { ...target, profile: "unknown" } }));
+});
+
+test("CloudEvents notices cannot be mistaken for ordinary occurrences", () => {
+  const body = valid("CloudEventsWebhookBody");
+  const base = {
+    specversion: "1.0", source: "urn:example:incidents", id: "evt_1",
+    time: "2026-02-19T16:00:00Z", datacontenttype: "application/json", mcpsubscriptionid: "sub_1",
+  };
+  const gap = { ...base, type: "io.modelcontextprotocol.events.gap", data: { cursor: "fresh" } };
+  const ended = { ...base, type: "io.modelcontextprotocol.events.terminated", data: { error: { code: -32024, message: "Forbidden" } } };
+  for (const notice of [gap, ended]) {
+    assert.ok(body(notice));
+    assert.ok(body({ ...notice, dataschema: null }));
+    assert.ok(body({ ...notice, mcpcursor: null }), "JSON null decodes as absent");
+    assert.ok(!body({ ...notice, mcpcursor: "fresh" }), "notices have no top-level watermark");
+    assert.ok(!body({ ...notice, mcpcursor: "" }), "an empty string is still a cursor");
+    assert.ok(valid("WebhookBody")(notice));
+    assert.ok(!valid("CloudEventOccurrence")(notice));
+    assert.ok(!body({ ...notice, data: {} }));
+    assert.ok(!body({ ...notice, mcpsubscriptionid: undefined }));
+  }
+  assert.ok(!body({ type: "gap", cursor: "fresh" }));
+  const event = { ...base, type: "incident.created", data: { incidentId: "INC-1" } };
+  assert.ok(body(event));
+  assert.ok(body({ ...event, mcpcursor: "" }));
+  assert.ok(body({ ...event, mcpcursor: null }));
+  assert.ok(!body({ ...event, data_base64: "e30=" }));
+  assert.ok(body({ ...event, dataschema: null }));
+  assert.ok(!body({ ...event, dataschema: "relative/path" }));
+  assert.ok(!body([event]));
 });
