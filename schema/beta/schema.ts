@@ -446,8 +446,7 @@ export interface UnsubscribeEventsRequest extends JSONRPCRequest {
 export type WebhookBody =
   | EventOccurrence
   | WebhookGapEnvelope
-  | WebhookTerminatedEnvelope
-  | WebhookVerificationEnvelope;
+  | WebhookTerminatedEnvelope;
 
 /** Events were skipped between refreshes. Treat as `truncated: true`. */
 export interface WebhookGapEnvelope {
@@ -459,12 +458,6 @@ export interface WebhookGapEnvelope {
 export interface WebhookTerminatedEnvelope {
   type: "terminated";
   error: Error;
-}
-
-/** Sent before activating delivery to an unverified endpoint, which echoes `challenge`. */
-export interface WebhookVerificationEnvelope {
-  type: "verification";
-  challenge: string;
 }
 
 /* Errors */
