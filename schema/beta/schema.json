@@ -1066,9 +1066,6 @@
         },
         {
           "$ref": "#/$defs/WebhookTerminatedEnvelope"
-        },
-        {
-          "$ref": "#/$defs/WebhookVerificationEnvelope"
         }
       ]
     },
@@ -1103,23 +1100,6 @@
       },
       "required": [
         "error",
-        "type"
-      ]
-    },
-    "WebhookVerificationEnvelope": {
-      "description": "Sent before activating delivery to an unverified endpoint, which echoes `challenge`.",
-      "type": "object",
-      "properties": {
-        "type": {
-          "type": "string",
-          "const": "verification"
-        },
-        "challenge": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "challenge",
         "type"
       ]
     },
